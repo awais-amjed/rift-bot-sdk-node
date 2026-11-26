@@ -67,7 +67,7 @@ export class BotSession {
    * Publish this bot's chat public key so members can seal things to it.
    *
    * Idempotent and cheap. Without it a bot is invisible to the sealing loop:
-   * `get_channel_key` only lists bots that have published one, so a bot that
+   * the channel key answer (`my_channel_key`) only lists bots that have published one, so a bot that
    * skipped this would wait forever for a media key nobody can produce.
    */
   publishChatKey(): Promise<void> {

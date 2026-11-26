@@ -6,7 +6,8 @@ import {
   SAMPLE_RATE,
   audioFrames,
 } from '../src/audio_frames.ts';
-import { VoiceConnection, grantAllowsSubscribe } from '../src/voice.ts';
+import { VoiceConnection, channelKeyAnswer, grantAllowsSubscribe } from '../src/voice.ts';
+import { BotError } from '../src/session.ts';
 
 /// What a bot may hear, and how what it says gets cut up.
 ///
@@ -189,4 +190,57 @@ test('leaving settles `closed` too', async () => {
   await voice.leave();
   await voice.closed;
   assert.equal(voice.connected, false);
+});
+
+/** A session that records what it was asked, on a server with or without the call. */
+function keySession(url: string, hasRpc: boolean) {
+  const asked: string[] = [];
+  return {
+    asked,
+    session: {
+      url,
+      async rpc<T>(name: string, params: Record<string, unknown>): Promise<T> {
+        asked.push(`rpc ${name} ${JSON.stringify(params)}`);
+        if (!hasRpc) {
+          throw new BotError('404: {"code":"PGRST202","message":"Could not find the function"}', 404);
+        }
+        return { my_voice_key: null, current_version: 1 } as T;
+      },
+      async callFunction(name: string, body: unknown) {
+        asked.push(`fn ${name} ${JSON.stringify(body)}`);
+        return { my_voice_key: null };
+      },
+    },
+  };
+}
+
+test('a voice key is the database call on a server that has it', async () => {
+  const { session, asked } = keySession('https://new.example', true);
+  const answer = await channelKeyAnswer(session, 'c1');
+  assert.equal(answer.current_version, 1);
+  assert.deepEqual(asked, ['rpc my_channel_key {"p_channel":"c1"}']);
+});
+
+test('an older server is asked the edge function, and not the call again', async () => {
+  const { session, asked } = keySession('https://old.example', false);
+  await channelKeyAnswer(session, 'c1');
+  await channelKeyAnswer(session, 'c1');
+  assert.deepEqual(asked, [
+    'rpc my_channel_key {"p_channel":"c1"}',
+    'fn get_channel_key {"channel_id":"c1"}',
+    'fn get_channel_key {"channel_id":"c1"}',
+  ]);
+});
+
+test('a refusal from the call is not taken for an older server', async () => {
+  const session = {
+    url: 'https://refusing.example',
+    async rpc<T>(): Promise<T> {
+      throw new BotError('400: {"code":"P0001","message":"channel_not_found"}', 400);
+    },
+    async callFunction() {
+      throw new Error('asked the function');
+    },
+  };
+  await assert.rejects(channelKeyAnswer(session, 'c1'), /channel_not_found/);
 });

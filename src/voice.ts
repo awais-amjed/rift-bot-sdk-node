@@ -359,9 +359,7 @@ async function mediaKey(
 ): Promise<{ key: Buffer; keyVersion: number }> {
   const deadline = Date.now() + MEDIA_KEY_WAIT_MS;
   for (;;) {
-    const data = await session.callFunction('get_channel_key', {
-      channel_id: channelId,
-    });
+    const data = await channelKeyAnswer(session, channelId);
     const sealed = data.my_voice_key as (Wrapped & { key_version: number }) | null;
     if (sealed) {
       return {
@@ -378,6 +376,37 @@ async function mediaKey(
     }
     await new Promise((resolve) => setTimeout(resolve, MEDIA_KEY_POLL_MS));
   }
+}
+
+/** Servers without `my_channel_key`, which are asked the edge function from then on. */
+const keyByFunction = new Set<string>();
+
+/**
+ * This bot's answer about [channelId]'s keys: `my_channel_key`, one database
+ * call, on a server that has it (self-host 1.9.1), and the `get_channel_key`
+ * edge function, which answers the same, on one that does not.
+ *
+ * Exported for its test.
+ */
+export async function channelKeyAnswer(
+  session: Pick<BotSession, 'url' | 'rpc' | 'callFunction'>,
+  channelId: string,
+): Promise<Record<string, unknown>> {
+  if (!keyByFunction.has(session.url)) {
+    try {
+      return (
+        (await session.rpc<Record<string, unknown> | null>('my_channel_key', {
+          p_channel: channelId,
+        })) ?? {}
+      );
+    } catch (err) {
+      if (!(err instanceof BotError && err.status === 404 && err.message.includes('PGRST202'))) {
+        throw err;
+      }
+      keyByFunction.add(session.url);
+    }
+  }
+  return session.callFunction('get_channel_key', { channel_id: channelId });
 }
 
 /**
