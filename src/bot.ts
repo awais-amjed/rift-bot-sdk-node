@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { signedPayload, sign } from './crypto.ts';
 import { imageInfo } from './image.ts';
 import { BotError, renewDelayMs, type BotSession } from './session.ts';
-import { joinVoice, type VoiceConnection, type VoiceOptions } from './voice.ts';
+import { VOICE_KEY_EVENT, joinVoice, type VoiceConnection, type VoiceOptions } from './voice.ts';
 import { DirectMessages, type DirectMessage } from './dm.ts';
 import { RealtimeListener } from './realtime.ts';
 import { ChannelReader, type ChannelMessage } from './channel.ts';
@@ -111,6 +111,8 @@ export class Bot {
 
   /// Null when [listen] was told not to use Realtime.
   #realtime: RealtimeListener | null = null;
+  /** The calls this bot is in, told when a member seals it a media key. */
+  readonly #voiceKeyListeners = new Set<(channelId: string) => void>();
   /// The server's presence topic, where the bot says it is running — the dot
   /// beside it in a member's list. Nothing is read from it.
   #presence: RealtimeListener | null = null;
@@ -391,9 +393,19 @@ export class Bot {
       // Every event here means "something you can read has changed", and one
       // drain answers all of them: the cursors decide what is actually new.
       // ...apart from a request for suggestions, which carries what it asks
-      // and reads nothing.
-      onEvent: (event) =>
-        event.event === SUGGEST_EVENT ? this.#suggest(event.payload) : this.#soon(onMessage),
+      // and reads nothing, and a new media key, which is news for a call and
+      // not for the messages.
+      onEvent: (event) => {
+        if (event.event === SUGGEST_EVENT) return this.#suggest(event.payload);
+        if (event.event === VOICE_KEY_EVENT) {
+          const channelId = (event.payload as { channel_id?: unknown })?.channel_id;
+          if (typeof channelId === 'string') {
+            for (const listener of this.#voiceKeyListeners) listener(channelId);
+          }
+          return;
+        }
+        return this.#soon(onMessage);
+      },
       onError: (error) => this.#reportError(new BotError(error.message)),
     });
     this.#realtime.start();
@@ -601,7 +613,10 @@ export class Bot {
    * only by this call. A text bot never loads a WebRTC stack.
    */
   joinVoice(channelId: string, options?: VoiceOptions): Promise<VoiceConnection> {
-    return joinVoice(this.session, channelId, options);
+    return joinVoice(this.session, channelId, options, (listener) => {
+      this.#voiceKeyListeners.add(listener);
+      return () => this.#voiceKeyListeners.delete(listener);
+    });
   }
 
   /**

@@ -273,6 +273,7 @@ export async function joinVoice(
   session: BotSession,
   channelId: string,
   options: VoiceOptions = {},
+  keyRings?: VoiceKeyRings,
 ): Promise<VoiceConnection> {
   const rtc = await loadRtc();
 
@@ -327,10 +328,105 @@ export async function joinVoice(
     BOT_KEY_INDEX,
     session,
   );
+  followMediaKey({
+    channelId,
+    version: media.keyVersion,
+    read: () => readMediaKey(session, channelId),
+    setKey: (key) => manager?.keyProvider?.setSharedKey(key, BOT_KEY_INDEX),
+    closed: connection.closed,
+    keyRings,
+  });
   // Not awaited: members hearing of the arrival a moment late is no reason
   // to hold the first song back.
   void announcePlace(session, (p) => p.enter(channelId));
   return connection;
+}
+
+/**
+ * What the database rings on the bot's own topic when a member seals it a
+ * media key (self-host 088): `{channel_id, key_version}`, never the key.
+ */
+export const VOICE_KEY_EVENT = 'voice_key';
+
+/**
+ * The channels a member just sealed this bot a media key in, as the bot hears
+ * them on its own topic (`voice_key`, self-host 088): subscribe a listener,
+ * get back the way to stop.
+ */
+export type VoiceKeyRings = (listener: (channelId: string) => void) => () => void;
+
+/**
+ * How often a bot in a call reads its media key again with no ring to say it
+ * changed: the backstop for a ring that never arrived, as the message poll is
+ * for messages. A ring is how it normally hears, within a second.
+ */
+export const MEDIA_KEY_RECHECK_MS = 30_000;
+
+/**
+ * Keep a call on the newest media key for as long as it lasts.
+ *
+ * A channel's key rotates when somebody is removed, and the members move the
+ * room to the new one within a second and seal this bot its media key under
+ * it: from then on they read the bot's frames with the new key, in the one
+ * slot a bot has. A bot still encrypting under the old one is heard by nobody
+ * (found live Nov 27 2026, silent until summoned again). So the key is read
+ * again when a member seals one and every {@link MEDIA_KEY_RECHECK_MS} in case
+ * that ring was lost, and taken only when it is newer: a ring names nothing to
+ * believe, it only says when to look, and what is read comes through the same
+ * rules as at the join.
+ *
+ * The old key is overwritten in place rather than added beside it, because a
+ * bot's frames always carry slot 0; what was in flight under it is lost,
+ * which is the beat of silence a bot hears at a rotation.
+ *
+ * Exported for its test.
+ */
+export function followMediaKey(follow: {
+  channelId: string;
+  version: number;
+  read: () => Promise<{ key: Buffer; keyVersion: number } | null>;
+  setKey: (key: Buffer) => void;
+  closed: Promise<void>;
+  keyRings?: VoiceKeyRings;
+  recheckMs?: number;
+  onError?: (error: unknown) => void;
+}): void {
+  let version = follow.version;
+  let reading = false;
+  let again = false;
+  let open = true;
+  const look = async (): Promise<void> => {
+    if (reading) {
+      again = true;
+      return;
+    }
+    reading = true;
+    try {
+      do {
+        again = false;
+        const newer = await follow.read();
+        if (open && newer && newer.keyVersion > version) {
+          follow.setKey(newer.key);
+          version = newer.keyVersion;
+        }
+      } while (again && open);
+    } catch (error) {
+      follow.onError?.(error);
+    } finally {
+      reading = false;
+    }
+  };
+  const timer = setInterval(() => void look(), follow.recheckMs ?? MEDIA_KEY_RECHECK_MS);
+  // A bot that is only waiting on this should still be able to exit.
+  timer.unref?.();
+  const unsubscribe = follow.keyRings?.((channelId) => {
+    if (channelId === follow.channelId) void look();
+  });
+  void follow.closed.then(() => {
+    open = false;
+    clearInterval(timer);
+    unsubscribe?.();
+  });
 }
 
 /** How long {@link mediaKey} waits for a member to seal one, and how often. */
@@ -359,14 +455,8 @@ async function mediaKey(
 ): Promise<{ key: Buffer; keyVersion: number }> {
   const deadline = Date.now() + MEDIA_KEY_WAIT_MS;
   for (;;) {
-    const data = await channelKeyAnswer(session, channelId);
-    const sealed = data.my_voice_key as (Wrapped & { key_version: number }) | null;
-    if (sealed) {
-      return {
-        key: unwrapKey(session.chatIdentity, sealed),
-        keyVersion: sealed.key_version,
-      };
-    }
+    const media = await readMediaKey(session, channelId);
+    if (media) return media;
     if (Date.now() >= deadline) {
       throw new BotError(
         'No media key for this channel after waiting. A member has to be ' +
@@ -376,6 +466,17 @@ async function mediaKey(
     }
     await new Promise((resolve) => setTimeout(resolve, MEDIA_KEY_POLL_MS));
   }
+}
+
+/** The newest media key sealed for this bot in [channelId], if any. One read. */
+async function readMediaKey(
+  session: BotSession,
+  channelId: string,
+): Promise<{ key: Buffer; keyVersion: number } | null> {
+  const data = await channelKeyAnswer(session, channelId);
+  const sealed = data.my_voice_key as (Wrapped & { key_version: number }) | null;
+  if (!sealed) return null;
+  return { key: unwrapKey(session.chatIdentity, sealed), keyVersion: sealed.key_version };
 }
 
 /** Servers without `my_channel_key`, which are asked the edge function from then on. */

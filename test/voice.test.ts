@@ -6,7 +6,13 @@ import {
   SAMPLE_RATE,
   audioFrames,
 } from '../src/audio_frames.ts';
-import { VoiceConnection, channelKeyAnswer, grantAllowsSubscribe } from '../src/voice.ts';
+import {
+  VoiceConnection,
+  channelKeyAnswer,
+  followMediaKey,
+  grantAllowsSubscribe,
+  type VoiceKeyRings,
+} from '../src/voice.ts';
 import { BotError } from '../src/session.ts';
 
 /// What a bot may hear, and how what it says gets cut up.
@@ -243,4 +249,116 @@ test('a refusal from the call is not taken for an older server', async () => {
     },
   };
   await assert.rejects(channelKeyAnswer(session, 'c1'), /channel_not_found/);
+});
+
+/// A call following its media key (self-host 088). A rotation mid-call left a
+/// bot encrypting under the old key, heard by nobody until it was summoned
+/// again (live test, Nov 27 2026).
+
+/** Rings the test sends by hand, and whether anybody still listens. */
+function rings() {
+  const listeners = new Set<(channelId: string) => void>();
+  const subscribe: VoiceKeyRings = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  return { subscribe, ring: (channelId: string) => listeners.forEach((l) => l(channelId)), listeners };
+}
+
+/** Keys the server has for this bot, newest last, and every read counted. */
+function keys(...versions: number[]) {
+  const state = { versions, reads: 0 };
+  const read = async () => {
+    state.reads++;
+    const v = state.versions.at(-1);
+    return v === undefined ? null : { key: Buffer.from(`key-${v}`), keyVersion: v };
+  };
+  return { state, read };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test('a ring for its channel takes the newer key', async () => {
+  const r = rings();
+  const k = keys(13);
+  const set: string[] = [];
+  let end!: () => void;
+  followMediaKey({
+    channelId: 'voice', version: 13, read: k.read,
+    setKey: (key) => set.push(key.toString()),
+    closed: new Promise((resolve) => { end = resolve; }),
+    keyRings: r.subscribe, recheckMs: 60_000,
+  });
+  k.state.versions.push(14);
+  r.ring('voice');
+  await settle();
+  assert.deepEqual(set, ['key-14']);
+  end();
+});
+
+test('a ring for another channel reads nothing', async () => {
+  const r = rings();
+  const k = keys(13, 14);
+  let end!: () => void;
+  followMediaKey({
+    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    closed: new Promise((resolve) => { end = resolve; }),
+    keyRings: r.subscribe, recheckMs: 60_000,
+  });
+  r.ring('lounge');
+  await settle();
+  assert.equal(k.state.reads, 0);
+  end();
+});
+
+test('a key no newer than the one held is not taken', async () => {
+  const r = rings();
+  const k = keys(13);
+  let end!: () => void;
+  followMediaKey({
+    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    closed: new Promise((resolve) => { end = resolve; }),
+    keyRings: r.subscribe, recheckMs: 60_000,
+  });
+  r.ring('voice');
+  k.state.versions.push(12);
+  r.ring('voice');
+  await settle();
+  assert.equal(k.state.reads >= 1, true);
+  end();
+});
+
+test('with no ring at all, the recheck still finds it', async () => {
+  const k = keys(13, 14);
+  const set: string[] = [];
+  let end!: () => void;
+  followMediaKey({
+    channelId: 'voice', version: 13, read: k.read,
+    setKey: (key) => set.push(key.toString()),
+    closed: new Promise((resolve) => { end = resolve; }),
+    recheckMs: 5,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(set, ['key-14']);
+  end();
+});
+
+test('a closed call stops listening and reading', async () => {
+  const r = rings();
+  const k = keys(13);
+  let end!: () => void;
+  const closed = new Promise<void>((resolve) => { end = resolve; });
+  followMediaKey({
+    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    closed, keyRings: r.subscribe, recheckMs: 5,
+  });
+  end();
+  await closed;
+  await settle();
+  const reads = k.state.reads;
+  k.state.versions.push(14);
+  r.ring('voice');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(r.listeners.size, 0);
+  assert.equal(k.state.reads, reads);
 });

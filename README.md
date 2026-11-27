@@ -74,8 +74,8 @@ image (`node:24-slim`), not Alpine.
 - **Reading a channel** — only one an admin has granted it
 - **Voice** — speak into a call; hear one only if an admin allows it
 
-What it can't do yet — hear a call through this package's own API, survive a
-key rotation mid-call, send attachments — is listed in the
+What it can't do yet — hear a call through this package's own API, send
+attachments — is listed in the
 [guide](docs/GUIDE.md#what-this-package-does-not-do-yet).
 
 ## Documentation

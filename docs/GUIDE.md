@@ -360,6 +360,16 @@ of the room — in a private channel before the bot could even look the channel 
 drop it, stop what was feeding it, and `joinVoice` afresh next time, as the
 example does.
 
+**A key rotation mid-call is followed.** Removing somebody from a channel
+rotates its key, and the bot's key is derived from it. The members in the call
+move to the new key within a second and seal the bot its own under it; the
+server then rings the bot (`voice_key`, Rift self-host 1.9.1 or newer) and the
+connection takes the new key. Without the ring, on an older server or from
+`joinVoice(session, …)` outside a `Bot`, it reads its key again every 30
+seconds. Either way what was in flight under the old key is lost, a beat of
+silence. Earlier versions set the key once, at the join, and a bot playing
+through a rotation went unheard until it joined again.
+
 **Members see the bot come and go.** `joinVoice` tells the server's members
 which channel the bot is in, and the connection tells them again when it
 closes, for any reason. It is the same message a member's app sends when it
@@ -477,12 +487,6 @@ installs — which is the one moment that sentence is still a decision.
 - **Hearing a call.** The grant exists and the token honours it, but this
   package has no `onAudio`: a granted bot connects and subscribes, and reading
   the frames is `@joinrift/rtc-node`'s API directly for now.
-- **Surviving a key rotation mid-call.** Removing somebody from a channel
-  rotates its key, and the bot's key is derived from it. This package sets the
-  key once, when it joins, and does not yet fetch the new one — so a bot that
-  was speaking when a rotation happened goes inaudible. Leave and `joinVoice`
-  again, which fetches the new key. (The slot does not move: a bot always
-  encrypts in slot 0, see WIRE.md §6, so re-keying is a `setSharedKey` away.)
 - **Attachments.** A bot's reply is text or a panel, in a channel or a DM. A
   panel can show a picture (`uploadImage`), but a bot cannot attach a file to a
   message.
