@@ -17,11 +17,29 @@ export class BotError extends Error {
    */
   readonly status?: number;
 
-  constructor(message: string, status?: number) {
-    super(message);
+  /**
+   * The refusal's code, when the server gave one: an edge function's `code`
+   * (`token_invalid`, `not_authorized`, …) or PostgREST's (`PGRST202`,
+   * `42501`, …). An edge function answers 200 whatever went wrong, so this is
+   * what says which refusal it was. An expired session there (`token_invalid`)
+   * is given `status` 401 as well, so one check covers both kinds of call.
+   */
+  readonly code?: string;
+
+  constructor(message: string, status?: number, options: { code?: string; cause?: unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.status = status;
+    this.code = options.code;
+  }
+
+  /** A session that ran out, which {@link Bot.renewSession} recovers. */
+  get isExpiredSession(): boolean {
+    return this.status === 401 || this.code === 'token_invalid';
   }
 }
+
+/** The length of a seed: 32 bytes, as every other Rift tool reads one. */
+export const SEED_BYTES = 32;
 
 /**
  * A bot's connection to one self-hosted Rift server.
@@ -55,7 +73,17 @@ export class BotSession {
   #userId: string | null = null;
 
   constructor(url: string, anonKey: string, serverId: string, seed: Buffer) {
-    this.url = url;
+    // A seed of the wrong length is refused rather than used: an empty file
+    // read as base64 is a zero-length seed, and an identity derived from it is
+    // one anybody can compute. An empty server id derives the host-only scope,
+    // central's, and fails later as an unknown user.
+    if (!seed || seed.length !== SEED_BYTES) {
+      throw new BotError(`a seed is ${SEED_BYTES} bytes; this one is ${seed?.length ?? 0}`);
+    }
+    if (typeof serverId !== 'string' || serverId.trim() === '') {
+      throw new BotError('no server id: it comes from the saved config, or from join');
+    }
+    this.url = url.replace(/\/+$/, '');
     this.#anonKey = anonKey;
     this.serverId = serverId;
     this.identity = deriveServerIdentity(seed, new URL(url).hostname, serverId);
@@ -71,7 +99,7 @@ export class BotSession {
    * skipped this would wait forever for a media key nobody can produce.
    */
   publishChatKey(): Promise<void> {
-    return this.patch(`users?id=eq.${this.#userId}`, {
+    return this.patchOne(`users?id=eq.${this.#userId}`, {
       chat_public_key: this.chatIdentity.publicKey.toString('base64'),
     });
   }
@@ -129,9 +157,11 @@ export class BotSession {
   }): Promise<BotSession> {
     const invite = parseInvite(options.invite);
     if (!invite) {
+      // The text is not repeated: a mistyped invite carries its code, and this
+      // message ends up in whatever logs the error.
       throw new BotError(
-        `Not an invite: ${options.invite}. Expected "<server-url>#<code>", or ` +
-          'the rift:// or https:// form of the same thing.',
+        'Not an invite. Expected "<server-url>#<code>", or the rift:// or ' +
+          'https:// form of the same thing.',
       );
     }
 
@@ -139,7 +169,10 @@ export class BotSession {
     const resolved = await callUnauthenticated(invite.serverUrl, 'resolve_invite', {
       invite_code: invite.inviteCode,
     });
-    const serverId = resolved.server_id as string;
+    const serverId = resolved.server_id;
+    if (typeof serverId !== 'string' || serverId === '') {
+      throw new BotError('resolve_invite returned no server id');
+    }
 
     // A session with no anon key: `login` and `register` are edge functions and
     // need none. Nothing touches a table until `register` hands one back.
@@ -184,18 +217,20 @@ export class BotSession {
       message: signed.message,
       signature: signed.signature,
     });
-    this.#token = data.access_token as string;
-    this.#userId = subjectOf(this.#token);
+    const token = data.access_token;
+    if (typeof token !== 'string') throw new BotError('login returned no token');
+    this.#token = token;
+    this.#userId = subjectOf(token);
   }
 
   /** Publish what this bot answers to, and what it does with what it is given. */
   publishManifest(manifest: Record<string, unknown>): Promise<void> {
-    return this.patch(`users?id=eq.${this.#userId}`, { manifest });
+    return this.patchOne(`users?id=eq.${this.#userId}`, { manifest });
   }
 
   async select<T = Record<string, unknown>>(query: string): Promise<T[]> {
     const res = await request(`${this.url}/rest/v1/${query}`, { headers: this.#headers() });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, query);
     return (await res.json()) as T[];
   }
 
@@ -205,7 +240,7 @@ export class BotSession {
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
       body: JSON.stringify(row),
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, table);
   }
 
   /** An insert that hands the row back — needed only where the id matters. */
@@ -218,7 +253,7 @@ export class BotSession {
       headers: { ...this.#headers(), Prefer: 'return=representation' },
       body: JSON.stringify(row),
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, table);
     return (await res.json()) as T[];
   }
 
@@ -235,7 +270,7 @@ export class BotSession {
       headers: this.#headers(),
       body: JSON.stringify(params),
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, `rpc/${name}`);
     const text = await res.text();
     return (text ? JSON.parse(text) : null) as T;
   }
@@ -246,7 +281,7 @@ export class BotSession {
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
       body: JSON.stringify(body),
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, query);
   }
 
   /**
@@ -259,7 +294,7 @@ export class BotSession {
       headers: { ...this.#headers(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ messages: [{ topic, event, payload, private: true }] }),
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, 'broadcast');
   }
 
   async remove(query: string): Promise<void> {
@@ -267,7 +302,33 @@ export class BotSession {
       method: 'DELETE',
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, query);
+  }
+
+  /**
+   * A {@link patch} that must change a row, for a write whose target can be
+   * gone: PostgREST answers 204 to one that matched nothing, so a panel a
+   * moderator deleted was redrawn, unseen, for as long as the song played.
+   * Fails with the code `not_found`. [query] names its rows, with no `select`.
+   */
+  async patchOne(query: string, body: Record<string, unknown>): Promise<void> {
+    const res = await request(`${this.url}/rest/v1/${query}&select=id`, {
+      method: 'PATCH',
+      headers: { ...this.#headers(), Prefer: 'return=representation' },
+      body: JSON.stringify(body),
+    });
+    await this.#throwIfFailed(res, query);
+    expectARow((await res.json()) as unknown[], query);
+  }
+
+  /** {@link remove}, for the same reason as {@link patchOne}. */
+  async removeOne(query: string): Promise<void> {
+    const res = await request(`${this.url}/rest/v1/${query}&select=id`, {
+      method: 'DELETE',
+      headers: { ...this.#headers(), Prefer: 'return=representation' },
+    });
+    await this.#throwIfFailed(res, query);
+    expectARow((await res.json()) as unknown[], query);
   }
 
   /**
@@ -287,7 +348,7 @@ export class BotSession {
       // fetch's types refuse a view that might sit on a SharedArrayBuffer.
       body: bytes as Uint8Array<ArrayBuffer>,
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, 'storage');
   }
 
   /** Delete a file this bot uploaded. Storage lets an uploader remove its own. */
@@ -296,7 +357,7 @@ export class BotSession {
       method: 'DELETE',
       headers: { apikey: this.#anonKey, Authorization: `Bearer ${this.#token}` },
     });
-    await this.#throwIfFailed(res);
+    await this.#throwIfFailed(res, 'storage');
   }
 
   async callFunction(name: string, body: unknown): Promise<Record<string, unknown>> {
@@ -308,11 +369,7 @@ export class BotSession {
       },
       body: JSON.stringify(body),
     });
-    const json = (await res.json()) as Record<string, unknown>;
-    if (json.success !== true) {
-      throw new BotError(`${name} failed: ${json.error ?? res.status}`, res.status);
-    }
-    return json.data as Record<string, unknown>;
+    return envelopeData(name, res);
   }
 
   #headers(): Record<string, string> {
@@ -323,10 +380,51 @@ export class BotSession {
     };
   }
 
-  async #throwIfFailed(res: Response): Promise<void> {
+  async #throwIfFailed(res: Response, what: string): Promise<void> {
     if (res.ok) return;
-    throw new BotError(`${res.status}: ${await res.text()}`, res.status);
+    const text = await res.text();
+    let code: string | undefined;
+    try {
+      const body = JSON.parse(text) as { code?: unknown };
+      if (typeof body?.code === 'string') code = body.code;
+    } catch {
+      // Not JSON: Storage and Realtime may answer in plain text.
+    }
+    throw new BotError(`${pathOf(what)}: ${res.status}: ${text}`, res.status, { code });
   }
+}
+
+/** A query's path, without the ids its query string carries. */
+function pathOf(query: string): string {
+  return query.split('?')[0];
+}
+
+function expectARow(rows: unknown[], what: string): void {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new BotError(`${pathOf(what)}: no such row, or not this bot's to change`, undefined, {
+      code: 'not_found',
+    });
+  }
+}
+
+/**
+ * An edge function's `{success, data, error, code}`, as data or as a
+ * {@link BotError} that keeps the code. They answer 200 whatever went wrong.
+ */
+async function envelopeData(name: string, res: Response): Promise<Record<string, unknown>> {
+  let json: Record<string, unknown>;
+  try {
+    json = (await res.json()) as Record<string, unknown>;
+  } catch {
+    throw new BotError(`${name}: ${res.status}: not a JSON answer`, res.status);
+  }
+  if (json?.success !== true) {
+    const code = typeof json?.code === 'string' ? json.code : undefined;
+    throw new BotError(`${name} failed: ${json?.error ?? res.status}`, code === 'token_invalid' ? 401 : res.status, {
+      code,
+    });
+  }
+  return json.data as Record<string, unknown>;
 }
 
 /** How long one request may take, start to end, before it is given up on. */
@@ -357,7 +455,15 @@ async function request(url: string, init: RequestInit = {}): Promise<Response> {
       headers: res.headers,
     });
   } catch (error) {
-    throw new BotError(`${new URL(url).pathname}: ${(error as Error).message}`);
+    // Built without `new URL`, which throws for the very input (no scheme)
+    // that made fetch fail, and the caller got a TypeError instead.
+    let path = url;
+    try {
+      path = new URL(url).pathname;
+    } catch {
+      path = url.split('?')[0];
+    }
+    throw new BotError(`${path}: ${(error as Error).message}`, undefined, { cause: error });
   }
 }
 
@@ -366,6 +472,13 @@ const RENEW_EARLY_MS = 5 * 60_000;
 
 /** The soonest a renewal is tried again: never a tight loop. */
 const RENEW_SOONEST_MS = 30_000;
+
+/**
+ * The longest a bot waits before signing in again, whatever the token says.
+ * Past about 24.8 days `setTimeout` fires at once, and an absurd expiry would
+ * have renewed in a loop.
+ */
+const RENEW_LATEST_MS = 24 * 3_600_000;
 
 /**
  * How long from `nowMs` until the session in `token` should be renewed.
@@ -381,7 +494,9 @@ export function renewDelayMs(token: string, nowMs: number): number {
     return RENEW_SOONEST_MS;
   }
   if (typeof exp !== 'number') return RENEW_SOONEST_MS;
-  return Math.max(exp * 1000 - RENEW_EARLY_MS - nowMs, RENEW_SOONEST_MS);
+  const wait = exp * 1000 - RENEW_EARLY_MS - nowMs;
+  if (!Number.isFinite(wait)) return RENEW_SOONEST_MS;
+  return Math.min(Math.max(wait, RENEW_SOONEST_MS), RENEW_LATEST_MS);
 }
 
 /** The `sub` claim — this bot's user id, which `users.id` is. */
@@ -407,9 +522,5 @@ async function callUnauthenticated(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const json = (await res.json()) as Record<string, unknown>;
-  if (json.success !== true) {
-    throw new BotError(`${name} failed: ${json.error ?? res.status}`);
-  }
-  return json.data as Record<string, unknown>;
+  return envelopeData(name, res);
 }
