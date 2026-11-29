@@ -11,6 +11,7 @@ import {
   channelKeyAnswer,
   followMediaKey,
   grantAllowsSubscribe,
+  memberKeyIndex,
   type VoiceKeyRings,
 } from '../src/voice.ts';
 import { BotError } from '../src/session.ts';
@@ -159,6 +160,9 @@ test('a token that cannot be read means no', () => {
 class FakeRoom {
   #onDisconnected: (() => void) | null = null;
   async connect(): Promise<void> {}
+  async getRtcStats(): Promise<unknown> {
+    return [];
+  }
   async disconnect(): Promise<void> {
     this.end();
   }
@@ -265,13 +269,18 @@ function rings() {
   return { subscribe, ring: (channelId: string) => listeners.forEach((l) => l(channelId)), listeners };
 }
 
+/** The media key a bot holds at one version. */
+function media(version: number, isChannelKey = false, tag = '') {
+  return { key: Buffer.from(`key-${version}${tag}`), keyVersion: version, isChannelKey };
+}
+
 /** Keys the server has for this bot, newest last, and every read counted. */
 function keys(...versions: number[]) {
   const state = { versions, reads: 0 };
   const read = async () => {
     state.reads++;
     const v = state.versions.at(-1);
-    return v === undefined ? null : { key: Buffer.from(`key-${v}`), keyVersion: v };
+    return v === undefined ? null : media(v);
   };
   return { state, read };
 }
@@ -284,8 +293,8 @@ test('a ring for its channel takes the newer key', async () => {
   const set: string[] = [];
   let end!: () => void;
   followMediaKey({
-    channelId: 'voice', version: 13, read: k.read,
-    setKey: (key) => set.push(key.toString()),
+    channelId: 'voice', held: media(13), read: k.read,
+    setKey: (m) => set.push(m.key.toString()),
     closed: new Promise((resolve) => { end = resolve; }),
     keyRings: r.subscribe, recheckMs: 60_000,
   });
@@ -301,7 +310,7 @@ test('a ring for another channel reads nothing', async () => {
   const k = keys(13, 14);
   let end!: () => void;
   followMediaKey({
-    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    channelId: 'voice', held: media(13), read: k.read, setKey: () => assert.fail('set'),
     closed: new Promise((resolve) => { end = resolve; }),
     keyRings: r.subscribe, recheckMs: 60_000,
   });
@@ -316,7 +325,7 @@ test('a key no newer than the one held is not taken', async () => {
   const k = keys(13);
   let end!: () => void;
   followMediaKey({
-    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    channelId: 'voice', held: media(13), read: k.read, setKey: () => assert.fail('set'),
     closed: new Promise((resolve) => { end = resolve; }),
     keyRings: r.subscribe, recheckMs: 60_000,
   });
@@ -333,8 +342,8 @@ test('with no ring at all, the recheck still finds it', async () => {
   const set: string[] = [];
   let end!: () => void;
   followMediaKey({
-    channelId: 'voice', version: 13, read: k.read,
-    setKey: (key) => set.push(key.toString()),
+    channelId: 'voice', held: media(13), read: k.read,
+    setKey: (m) => set.push(m.key.toString()),
     closed: new Promise((resolve) => { end = resolve; }),
     recheckMs: 5,
   });
@@ -349,7 +358,7 @@ test('a closed call stops listening and reading', async () => {
   let end!: () => void;
   const closed = new Promise<void>((resolve) => { end = resolve; });
   followMediaKey({
-    channelId: 'voice', version: 13, read: k.read, setKey: () => assert.fail('set'),
+    channelId: 'voice', held: media(13), read: k.read, setKey: () => assert.fail('set'),
     closed, keyRings: r.subscribe, recheckMs: 5,
   });
   end();
@@ -361,4 +370,147 @@ test('a closed call stops listening and reading', async () => {
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(r.listeners.size, 0);
   assert.equal(k.state.reads, reads);
+});
+
+test('the same version sealed again as the other kind is taken', async () => {
+  // A listening grant changed while the bot plays deletes its rows, and the
+  // next member seals the other kind at the version it already had.
+  const r = rings();
+  let next = media(13);
+  const set: boolean[] = [];
+  let end!: () => void;
+  followMediaKey({
+    channelId: 'voice', held: media(13), read: async () => next,
+    setKey: (m) => set.push(m.isChannelKey),
+    closed: new Promise((resolve) => { end = resolve; }),
+    keyRings: r.subscribe, recheckMs: 60_000,
+  });
+  r.ring('voice');
+  await settle();
+  assert.deepEqual(set, [], 'the same key again is not news');
+  next = media(13, true, '-channel');
+  r.ring('voice');
+  await settle();
+  assert.deepEqual(set, [true]);
+  end();
+});
+
+test('a listener holds the channel key in the slot members encrypt in', () => {
+  assert.equal(memberKeyIndex(1), 1);
+  assert.equal(memberKeyIndex(16), 0);
+  assert.equal(memberKeyIndex(35), 3);
+});
+
+/// Playing, against a stand-in for rtc-node: what is published and taken
+/// down, and what a stop reaches.
+
+class FakeSource {
+  closed = false;
+  cleared = 0;
+  frames = 0;
+  async captureFrame(): Promise<void> {
+    if (this.closed) throw new Error('AudioSource is closed');
+    this.frames++;
+  }
+  clearQueue(): void {
+    this.cleared++;
+  }
+  async waitForPlayout(): Promise<void> {}
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+
+function fakeRtc() {
+  const sources: FakeSource[] = [];
+  return {
+    sources,
+    module: {
+      AudioSource: class {
+        constructor() {
+          const source = new FakeSource();
+          sources.push(source);
+          return source;
+        }
+      },
+      LocalAudioTrack: { createAudioTrack: () => ({}) },
+      AudioFrame: class {},
+      TrackPublishOptions: class {
+        source = 0;
+      },
+      TrackSource: { SOURCE_MICROPHONE: 2 },
+    },
+  };
+}
+
+class PublishingRoom extends FakeRoom {
+  published = new Set<string>();
+  #next = 0;
+  localParticipant = {
+    publishTrack: async () => {
+      const sid = `TR_${++this.#next}`;
+      this.published.add(sid);
+      return { sid };
+    },
+    unpublishTrack: async (sid: string) => {
+      this.published.delete(sid);
+    },
+  };
+}
+
+/** A stream that hands over one frame and then waits, as a stalled ffmpeg does. */
+async function* stalled(): AsyncGenerator<Uint8Array> {
+  yield new Uint8Array(FRAME_BYTES);
+  await new Promise(() => {});
+}
+
+test('a play takes its track down when it ends', async () => {
+  const rtc = fakeRtc();
+  const room = new PublishingRoom();
+  const voice = new VoiceConnection('channel', false, rtc.module as never, room, 0);
+  await voice.play(chunks(FRAME_BYTES * 3));
+  assert.equal(rtc.sources[0].frames, 3);
+  assert.equal(room.published.size, 0, 'every song left a track behind sending silence');
+});
+
+test('a stop reaches a play waiting on a stalled stream, and empties the queue', async () => {
+  const rtc = fakeRtc();
+  const room = new PublishingRoom();
+  const voice = new VoiceConnection('channel', false, rtc.module as never, room, 0);
+  const playing = voice.play(stalled());
+  await settle();
+  assert.equal(voice.playing, true);
+  voice.stop();
+  await playing;
+  assert.equal(rtc.sources[0].cleared, 1);
+  assert.equal(room.published.size, 0);
+});
+
+test('stop() then play() is a skip: the old play ends, the new one plays out', async () => {
+  // One flag for every play let the stopped song carry on beside the next
+  // one, and the old one's end then ended the new.
+  const rtc = fakeRtc();
+  const room = new PublishingRoom();
+  const voice = new VoiceConnection('channel', false, rtc.module as never, room, 0);
+  const first = voice.play(stalled());
+  await settle();
+  voice.stop();
+  const second = voice.play(chunks(FRAME_BYTES * 2));
+  await assert.rejects(voice.play(chunks(FRAME_BYTES)), /already playing/);
+  await first;
+  await second;
+  assert.equal(rtc.sources.length, 2);
+  assert.equal(rtc.sources[1].frames, 2, 'the new song played out');
+  assert.equal(room.published.size, 0);
+});
+
+test('leaving during a play ends it cleanly rather than rejecting it', async () => {
+  const rtc = fakeRtc();
+  const room = new PublishingRoom();
+  const voice = new VoiceConnection('channel', false, rtc.module as never, room, 0);
+  const playing = voice.play(stalled());
+  await settle();
+  await voice.leave();
+  await playing;
+  assert.equal(voice.connected, false);
 });

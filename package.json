@@ -38,7 +38,7 @@
     "test": "node --test test/*.test.ts"
   },
   "peerDependencies": {
-    "@joinrift/rtc-node": ">=1.1.0"
+    "@joinrift/rtc-node": "^1.1.0"
   },
   "peerDependenciesMeta": {
     "@joinrift/rtc-node": {
