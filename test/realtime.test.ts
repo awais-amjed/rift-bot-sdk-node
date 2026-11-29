@@ -294,3 +294,67 @@ test('an update the server no longer knows the topic for joins it again', (t) =>
   assert.equal(joins(socket).length, 2);
   assert.deepEqual(state.errors, [], 'nothing wrong worth reporting');
 });
+
+test('a refused join is tried again, not left until the token changes', (t) => {
+  // A server back from a restart refuses joins for a moment; left standing,
+  // the bot was off its topic until the next renewal, most of an hour.
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const { subject, socket, state } = listener();
+  subject.start();
+  socket.open();
+  socket.deliver({ topic: 'realtime:user:bot-1', event: 'phx_reply', ref: socket.join?.ref, payload: { status: 'error', response: { reason: 'Tenant not ready' } } });
+  assert.equal(state.errors.length, 1);
+  t.mock.timers.tick(1_000);
+  assert.equal(joins(socket).length, 2);
+  socket.deliver({ topic: 'realtime:user:bot-1', event: 'phx_reply', ref: joins(socket).at(-1)?.ref, payload: { status: 'ok' } });
+  assert.equal(subject.connected, true);
+});
+
+test('the close of an older join is not this one closing', (t) => {
+  // Realtime closes the older of two joins of one topic with its ref. Read as
+  // this join's close, every rejoin closed the one before, once a second.
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const { subject, socket } = listener();
+  subject.start();
+  socket.open();
+  const first = socket.join?.ref;
+  socket.deliver({ topic: 'realtime:user:bot-1', event: 'phx_reply', ref: first, payload: { status: 'ok' } });
+  socket.deliver({ topic: 'realtime:user:bot-1', event: 'phx_close', ref: 'some-older-join', payload: {} });
+  assert.equal(subject.connected, true);
+  t.mock.timers.tick(30_000);
+  assert.equal(joins(socket).length, 1);
+});
+
+test('a token set while a join is out waits for its answer', () => {
+  const { subject, socket } = listener();
+  subject.start();
+  socket.open();
+  subject.setToken('jwt-2');
+  assert.equal(joins(socket).length, 1, 'no second join while the first is unanswered');
+});
+
+test('a socket whose heartbeats go unanswered is dropped and opened again', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const sockets: FakeSocket[] = [];
+  const subject = new RealtimeListener({
+    url: 'https://server.invalid',
+    anonKey: 'k',
+    token: 'jwt-1',
+    topic: 'user:bot-1',
+    onEvent: () => {},
+    onError: () => {},
+    connect: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  subject.start();
+  sockets[0].open();
+  sockets[0].deliver({ topic: 'realtime:user:bot-1', event: 'phx_reply', ref: sockets[0].join?.ref, payload: { status: 'ok' } });
+  t.mock.timers.tick(25_000); // a heartbeat goes out, and nothing comes back
+  t.mock.timers.tick(25_000);
+  t.mock.timers.tick(1_000);
+  assert.equal(sockets.length, 2, 'a half-open socket is given up on');
+  subject.stop();
+});

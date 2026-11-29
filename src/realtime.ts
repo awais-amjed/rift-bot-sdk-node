@@ -26,6 +26,12 @@ export interface RealtimeEvent {
 
 const HEARTBEAT_MS = 25_000;
 
+/**
+ * How long the socket may take to open. Without a deadline a server that took
+ * the connection and never finished the handshake held the listener for good.
+ */
+const CONNECT_TIMEOUT_MS = 15_000;
+
 /** `WebSocket.OPEN`, without needing the class to read it. */
 const OPEN = 1;
 
@@ -92,6 +98,13 @@ export class RealtimeListener {
   #joinRef: string | null = null;
   /** Whether the server accepted the latest join and has not closed it since. */
   #joined = false;
+  /** Whether a join is out with no answer yet. */
+  #joinPending = false;
+  /** Whether anything came back since the last heartbeat went out. A
+   *  half-open socket is otherwise noticed only when the OS gives up on it,
+   *  minutes later, and the topic is deaf all that time. */
+  #heard = true;
+  #opening: ReturnType<typeof setTimeout> | null = null;
   #rejoin: ReturnType<typeof setTimeout> | null = null;
   #token: string;
   #stopped = false;
@@ -114,8 +127,11 @@ export class RealtimeListener {
   stop(): void {
     this.#stopped = true;
     this.#clearTimers();
-    this.#socket?.close();
+    const socket = this.#socket;
     this.#socket = null;
+    this.#joined = false;
+    this.#joinPending = false;
+    socket?.close();
   }
 
   /**
@@ -129,7 +145,11 @@ export class RealtimeListener {
     this.#token = token;
     if (this.#socket?.readyState !== OPEN) return;
     if (!this.#joined) {
-      this.#join();
+      // A join already out is left to be answered: a second one makes the
+      // server close the first, which used to read as this topic closing, a
+      // rejoin a second for good. Refused for its old token, it is joined
+      // again with this one.
+      if (!this.#joinPending) this.#join();
       return;
     }
     this.#send({
@@ -159,12 +179,31 @@ export class RealtimeListener {
       return;
     }
     this.#socket = socket;
+    // Events from a socket this listener has let go of are not its own: a
+    // `close` arriving late after a stop and a start dropped the new socket.
+    const current = () => this.#socket === socket;
+    this.#opening = unref(
+      setTimeout(() => {
+        if (!current() || socket.readyState === OPEN) return;
+        this.#abandon(socket, new Error(`realtime: ${this.#options.topic}: timed out opening the socket`));
+      }, CONNECT_TIMEOUT_MS),
+    );
 
     socket.addEventListener('open', () => {
-      this.#attempt = 0;
+      if (!current()) return;
+      if (this.#opening) clearTimeout(this.#opening);
+      this.#opening = null;
+      // The backoff starts over at a join, not here: a server that takes the
+      // socket and closes it at once would otherwise be asked every second.
+      this.#heard = true;
       this.#join();
       this.#heartbeat = unref(
         setInterval(() => {
+          if (!this.#heard) {
+            this.#abandon(socket, new Error(`realtime: ${this.#options.topic}: the server stopped answering heartbeats`));
+            return;
+          }
+          this.#heard = false;
           this.#send({
             topic: 'phoenix',
             event: 'heartbeat',
@@ -175,9 +214,24 @@ export class RealtimeListener {
       );
     });
 
-    socket.addEventListener('message', (frame) => this.#received(frame.data));
+    socket.addEventListener('message', (frame) => {
+      if (current()) this.#received(frame.data);
+    });
     socket.addEventListener('error', () => {});
-    socket.addEventListener('close', () => this.#failed(null));
+    socket.addEventListener('close', () => {
+      if (current()) this.#failed(null);
+    });
+  }
+
+  /** Let go of [socket] and reconnect, without waiting for it to close. */
+  #abandon(socket: Socketish, error: Error): void {
+    this.#socket = null;
+    try {
+      socket.close();
+    } catch {
+      // Closing a dead socket can throw; it is let go of either way.
+    }
+    this.#failed(error);
   }
 
   /**
@@ -189,6 +243,7 @@ export class RealtimeListener {
     if (this.#rejoin) clearTimeout(this.#rejoin);
     this.#rejoin = null;
     this.#joined = false;
+    this.#joinPending = true;
     this.#joinRef = String(++this.#ref);
     this.#send({
       topic: this.#phoenixTopic,
@@ -213,13 +268,14 @@ export class RealtimeListener {
    */
   #lost(): void {
     this.#joined = false;
+    this.#joinPending = false;
     if (this.#rejoin || this.#stopped) return;
     const wait = RETRY_MS[Math.min(this.#attempt, RETRY_MS.length - 1)];
     this.#attempt++;
     this.#rejoin = unref(
       setTimeout(() => {
         this.#rejoin = null;
-        if (this.#socket?.readyState === OPEN) this.#join();
+        if (this.#socket?.readyState === OPEN && !this.#joined && !this.#joinPending) this.#join();
       }, wait),
     );
   }
@@ -237,6 +293,8 @@ export class RealtimeListener {
     } catch {
       return;
     }
+    if (!frame || typeof frame !== 'object') return;
+    this.#heard = true;
     if (frame.topic !== this.#phoenixTopic) return;
 
     if (frame.event === 'broadcast') {
@@ -251,8 +309,11 @@ export class RealtimeListener {
       return;
     }
 
+    // Realtime drops the older of two joins of one topic and closes it with
+    // that join's ref; read as this join's close, the next rejoin closed this
+    // one in turn. A close with no ref is the server's own (the token ran out).
     if (frame.event === 'phx_close' || frame.event === 'phx_error') {
-      this.#lost();
+      if (frame.ref == null || frame.ref === this.#joinRef) this.#lost();
       return;
     }
 
@@ -264,6 +325,9 @@ export class RealtimeListener {
       // entry when its socket drops, and joining again does not bring it back.
       if (payload.status === 'ok' && frame.ref === this.#joinRef) {
         this.#joined = true;
+        this.#joinPending = false;
+        if (this.#rejoin) clearTimeout(this.#rejoin);
+        this.#rejoin = null;
         this.#attempt = 0;
         this.#track();
         return;
@@ -281,6 +345,11 @@ export class RealtimeListener {
           return;
         }
         this.#report(new Error(`realtime: ${this.#options.topic}: ${reason}`));
+        // Joined again on the same backoff, with the newest token. A server
+        // back from a restart refuses joins for a moment, and a refusal left
+        // standing kept the bot off its topic until the next renewal, most of
+        // an hour.
+        if (frame.ref === this.#joinRef) this.#lost();
       }
     }
   }
@@ -308,6 +377,7 @@ export class RealtimeListener {
     this.#clearTimers();
     this.#socket = null;
     this.#joined = false;
+    this.#joinPending = false;
     if (error) this.#report(error);
     if (this.#stopped) return;
     const wait = RETRY_MS[Math.min(this.#attempt, RETRY_MS.length - 1)];
@@ -319,9 +389,11 @@ export class RealtimeListener {
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     if (this.#retry) clearTimeout(this.#retry);
     if (this.#rejoin) clearTimeout(this.#rejoin);
+    if (this.#opening) clearTimeout(this.#opening);
     this.#heartbeat = null;
     this.#retry = null;
     this.#rejoin = null;
+    this.#opening = null;
   }
 
   #report(error: unknown): void {
