@@ -14,9 +14,8 @@ import {
  * No dependencies, and that is the point rather than a boast: everything a bot
  * needs is HMAC-SHA256, an Ed25519 keypair from a seed, one signature and
  * base64 — all of which Node has had for years. There is no X25519, no AES-GCM
- * and no Argon2id *here*: a bot never holds a channel key, and the two things it
- * does open — its own media key, and its own DMs — live in `sealed.ts` and
- * `dm.ts`.
+ * and no Argon2id *here*: what a bot opens (a key sealed to it, its DMs, a
+ * granted channel's messages) lives in `sealed.ts`, `dm.ts` and `verify.ts`.
  *
  * Every value this file produces is checked against `../test/wire_vectors.json`
  * — the same file the Dart implementation is checked against. That is the only

@@ -17,7 +17,7 @@ const bot = new Bot(session);
 await session.login();
 await session.publishManifest({
   description: 'Says what you said',
-  commands: [{ name: 'echo', description: 'Repeat something', usage: '/echo <text>' }],
+  commands: [{ name: 'echo', description: 'Repeat something', usage: '<text>' }],
 });
 
 await bot.listen(async (message) => {

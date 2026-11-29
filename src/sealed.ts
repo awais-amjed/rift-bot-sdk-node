@@ -78,11 +78,17 @@ export function unwrapKey(identity: ChatIdentity, wrapped: Wrapped): Buffer {
   // The Dart side stores ciphertext and tag concatenated, with the nonce
   // beside them. GCM's tag is the last 16 bytes.
   const sealed = Buffer.from(wrapped.ciphertext, 'base64');
+  if (sealed.length < 16) throw new Error('a sealed key shorter than its tag');
   const tag = sealed.subarray(sealed.length - 16);
   const body = sealed.subarray(0, sealed.length - 16);
 
-  const decipher = createDecipheriv('aes-256-gcm', wrappingKey, Buffer.from(wrapped.nonce, 'base64'));
+  const decipher = createDecipheriv('aes-256-gcm', wrappingKey, Buffer.from(wrapped.nonce, 'base64'), {
+    authTagLength: 16,
+  });
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
-  return Buffer.from(plaintext, 'base64');
+  const key = Buffer.from(plaintext, 'base64');
+  // Checked here, where it can say what is wrong, not at the frame cryptor.
+  if (key.length !== 32) throw new Error(`a sealed key of ${key.length} bytes, not 32`);
+  return key;
 }

@@ -1,6 +1,6 @@
 import { createCipheriv, createHmac, diffieHellman, randomBytes } from 'node:crypto';
 
-import { conversationContext, sign, signedPayload, verifySignature } from './crypto.ts';
+import { conversationContext, sign, signedPayload } from './crypto.ts';
 import { x25519PublicFrom, type ChatIdentity } from './sealed.ts';
 import { BotError, type BotSession } from './session.ts';
 import { open, SenderKeys } from './verify.ts';
@@ -81,7 +81,24 @@ export interface DirectMessage {
   readonly peerId: string;
   readonly text: string;
   readonly sentAt: string;
+  /** Set when the sender edited it; an edit is handed on again with this set. */
+  readonly editedAt?: string;
 }
+
+/** One read of a bot's DMs, from {@link DirectMessages.readSince}. */
+export interface DmPage {
+  /** What opened, oldest first. */
+  readonly messages: DirectMessage[];
+  /** The last id this read looked at: where the next one starts. */
+  readonly readTo: number;
+  /** Whether more rows may be waiting past this page. */
+  readonly more: boolean;
+}
+
+/** The most rows one read asks for. */
+const PAGE = 500;
+
+const COLUMNS = 'id,sender_id,recipient_id,ciphertext,nonce,key_version,signature,created_at,edited_at';
 
 /** A row of `dm_messages` as it comes back. */
 interface DmRow {
@@ -93,6 +110,7 @@ interface DmRow {
   key_version: number;
   signature: string | null;
   created_at: string;
+  edited_at?: string | null;
 }
 
 /**
@@ -116,20 +134,39 @@ export class DirectMessages {
     this.#senders = new SenderKeys(session);
   }
 
-  /** Everything sent to this bot after [afterId], oldest first. */
+  /** Sent to this bot after [afterId], oldest first, one page of them. */
   async since(afterId: number): Promise<DirectMessage[]> {
-    const rows = await this.session.select<DmRow>(
-      'dm_messages?select=id,sender_id,recipient_id,ciphertext,nonce,' +
-        'key_version,signature,created_at' +
-        `&recipient_id=eq.${this.session.userId}&id=gt.${afterId}&order=id.asc`,
-    );
+    return (await this.readSince(afterId)).messages;
+  }
 
-    const out: DirectMessage[] = [];
+  /**
+   * {@link since}, saying how far it read. A row left out still moves
+   * `readTo`: a cursor moved only by what opened stood still behind a page of
+   * rows that never would, and one member sending that many blinded the bot
+   * to every DM after them.
+   */
+  async readSince(afterId: number): Promise<DmPage> {
+    const rows = await this.session.select<DmRow>(
+      `dm_messages?select=${COLUMNS}` +
+        `&recipient_id=eq.${this.session.userId}&id=gt.${afterId}&order=id.asc&limit=${PAGE}`,
+    );
+    const messages: DirectMessage[] = [];
+    let readTo = afterId;
     for (const row of rows) {
       const opened = await this.#open(row);
-      if (opened) out.push(opened);
+      if (opened) messages.push(opened);
+      readTo = row.id;
     }
-    return out;
+    return { messages, readTo, more: rows.length >= PAGE };
+  }
+
+  /** One DM to this bot by id, opened, or null when it is gone or does not
+   *  open. What an edit's ring is answered with. */
+  async readOne(id: number): Promise<DirectMessage | null> {
+    const rows = await this.session.select<DmRow>(
+      `dm_messages?select=${COLUMNS}&recipient_id=eq.${this.session.userId}&id=eq.${id}`,
+    );
+    return rows.length === 0 ? null : this.#open(rows[0]);
   }
 
   /** The newest id addressed to this bot, so a restart starts from *now*. */
@@ -168,20 +205,22 @@ export class DirectMessages {
    * message it was never part of.
    */
   async #open(row: DmRow): Promise<DirectMessage | null> {
+    // Requests that fail are passed up, so the pass stops short of this row and
+    // reads it again; only a row that will never open is left out. Caught
+    // together, one failed lookup between two that worked lost a DM for good.
+    if (!row.signature) return null;
+    const contextId = conversationContext(row.sender_id, row.recipient_id);
+    const payload = signedPayload(contextId, row.key_version, row.nonce, row.ciphertext);
+    if (!(await this.#senders.signedBy(row.sender_id, payload, row.signature))) return null;
+    const key = await this.#lookupKey(row.sender_id);
+    if (!key) return null;
     try {
-      const key = await this.#keyFor(row.sender_id);
-      const contextId = conversationContext(row.sender_id, row.recipient_id);
-      const payload = signedPayload(contextId, row.key_version, row.nonce, row.ciphertext);
-
-      const senderKey = await this.#senders.publicKeyFor(row.sender_id);
-      if (!senderKey || !row.signature) return null;
-      if (!verifySignature(payload, row.signature, senderKey)) return null;
-
       return {
         id: row.id,
         peerId: row.sender_id,
         text: decodeBody(open(row.ciphertext, row.nonce, key)),
         sentAt: row.created_at,
+        ...(row.edited_at ? { editedAt: row.edited_at } : {}),
       };
     } catch {
       return null;
@@ -189,6 +228,18 @@ export class DirectMessages {
   }
 
   async #keyFor(peerId: string): Promise<Buffer> {
+    const key = await this.#lookupKey(peerId);
+    if (!key) {
+      throw new BotError(
+        `${peerId} has published no usable chat key, so there is no conversation to open`,
+      );
+    }
+    return key;
+  }
+
+  /** The conversation key with [peerId]: null when they have published no chat
+   *  key or one that is not an X25519 key; a failed request throws. */
+  async #lookupKey(peerId: string): Promise<Buffer | null> {
     const cached = this.#keys.get(peerId);
     if (cached) return cached;
 
@@ -196,12 +247,13 @@ export class DirectMessages {
       `users?select=chat_public_key&id=eq.${peerId}`,
     );
     const theirs = rows[0]?.chat_public_key;
-    if (!theirs) {
-      throw new BotError(
-        `${peerId} has published no chat key, so there is no conversation to open`,
-      );
+    if (!theirs) return null;
+    let key: Buffer;
+    try {
+      key = deriveDmKey(this.session.chatIdentity, theirs);
+    } catch {
+      return null;
     }
-    const key = deriveDmKey(this.session.chatIdentity, theirs);
     this.#keys.set(peerId, key);
     return key;
   }

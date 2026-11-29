@@ -53,7 +53,7 @@ const connections = new Map<string, VoiceConnection>();
 
 /** Decode anything ffmpeg understands into what LiveKit wants. */
 function decode(source: string): ChildProcessWithoutNullStreams {
-  return spawn('ffmpeg', [
+  const child = spawn('ffmpeg', [
     '-hide_banner',
     '-loglevel', 'error',
     '-i', source,
@@ -63,6 +63,9 @@ function decode(source: string): ChildProcessWithoutNullStreams {
     // `-` is stdout, which `play` consumes as an async iterable of Buffers.
     'pipe:1',
   ]);
+  // Read, or a decoder with a lot to say fills the pipe and stalls.
+  child.stderr.on('data', (line: Buffer) => console.error(`ffmpeg: ${line.toString().trim()}`));
+  return child;
 }
 
 /**
@@ -189,6 +192,13 @@ await bot.listen(async (message) => {
       const source = args(message);
       if (!source) {
         await bot.replyPrivately(message, 'Usage: /play <url>');
+        return;
+      }
+      // An address on the web and nothing else: given to ffmpeg as typed, a
+      // member could have it read a file on this machine, or an address on its
+      // own network.
+      if (!/^https?:\/\//i.test(source)) {
+        await bot.replyPrivately(message, 'Give an http:// or https:// address.');
         return;
       }
       await play(message, source);

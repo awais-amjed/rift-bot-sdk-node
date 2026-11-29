@@ -1,4 +1,4 @@
-import { signedPayload, verifySignature } from './crypto.ts';
+import { signedPayload } from './crypto.ts';
 import { decodeBody } from './dm.ts';
 import { unwrapKey } from './sealed.ts';
 import type { BotSession } from './session.ts';
@@ -12,6 +12,30 @@ import { open, SenderKeys } from './verify.ts';
  */
 const KEY_REFETCH_MS = 30_000;
 
+/** The most rows one read asks for. */
+const PAGE = 200;
+
+/**
+ * How long a read waits on a version with no key while messages under
+ * versions it holds keep coming after it. A real rotation is sealed to this
+ * bot by the first member who opens the channel, and they open it to write,
+ * so a missing key with members writing past it is a row stamped with a
+ * version the channel never had. Any member could stall a moderation bot for
+ * good with one; after this long it is skipped, and said.
+ */
+export const STALL_LIMIT_MS = 5 * 60_000;
+
+/** One read of a channel, from {@link ChannelReader.readSince}. */
+export interface ChannelPage {
+  /** What opened, oldest first. */
+  readonly messages: ChannelMessage[];
+  /** The last id this read settled, delivered or skipped for good: where the
+   *  next read starts. Rows after it wait for a key. */
+  readonly readTo: number;
+  /** Whether more rows may be waiting past this page. */
+  readonly more: boolean;
+}
+
 /** One channel message, opened. */
 export interface ChannelMessage {
   readonly id: number;
@@ -22,6 +46,10 @@ export interface ChannelMessage {
   /** Which key version it was sealed under. Useful for nothing but debugging a
    *  rotation, and the one number this whole feature turns on. */
   readonly keyVersion: number;
+  /** Set when its author edited it. An edit is handed on again with this set:
+   *  a moderation bot that saw only the first version could be dodged by
+   *  posting something harmless and editing it. */
+  readonly editedAt?: string;
 }
 
 interface MessageRow {
@@ -33,7 +61,13 @@ interface MessageRow {
   signature: string | null;
   key_version: number;
   created_at: string;
+  edited_at?: string | null;
 }
+
+/** What this bot holds for one key version. */
+type Held = { key: Buffer } | 'not-yet' | 'unopenable';
+
+const COLUMNS = 'id,channel_id,sender_id,ciphertext,nonce,signature,key_version,created_at,edited_at';
 
 interface KeyRow {
   key_version: number;
@@ -78,6 +112,13 @@ export class ChannelReader {
   /** When the keyring was last fetched, so a missing version is retried on a
    *  budget rather than on every message. */
   #loadedAt = 0;
+  /** Versions whose row is there and does not open, or that never came:
+   *  waiting cannot change those, so their rows are skipped. */
+  readonly #unopenable = new Set<number>();
+  /** What went wrong that nobody has been told yet. */
+  #problems: string[] = [];
+  /** The version a read is held up at while later rows are readable, and since when. */
+  #stalled: { version: number; since: number } | null = null;
 
   constructor(session: BotSession, channelId: string) {
     this.session = session;
@@ -110,44 +151,113 @@ export class ChannelReader {
    * table and one sequence, so it crosses everything said anywhere on the
    * server since this channel last spoke. Seconds on a busy server, for one
    * row. The RPC takes it off `idx_messages_channel` instead.
+   *
+   * Before self-host 1.9.1 the RPC picked its row without the caller's
+   * visibility and then dropped it under the policy, so a newest row this bot
+   * may not see (a webhook post, a press, somebody's private reply) answered
+   * nothing, and starting from 0 handed the handler the whole backlog as new.
+   * The table is asked then instead.
    */
   async newestId(): Promise<number> {
     const rows = await this.session.select<{ id: number }>(
       `rpc/channel_messages?p_channel=${this.channelId}&p_limit=1&select=id`,
     );
-    return rows.length === 0 ? 0 : rows[0].id;
+    if (rows.length > 0) return rows[0].id;
+    const fallback = await this.session.select<{ id: number }>(
+      `messages?select=id&channel_id=eq.${this.channelId}&order=id.desc&limit=1`,
+    );
+    return fallback.length === 0 ? 0 : fallback[0].id;
   }
 
   /**
-   * Everything readable here after [afterId], oldest first.
+   * Readable messages here after [afterId], oldest first, one page of them.
    *
    * **Stops at the first message whose key has not arrived yet**, rather than
    * skipping it. A rotation is sealed for this bot by the next member to open
    * the channel, so a version can exist for a moment before its key does — and
    * a caller that advanced past those rows would drop exactly the stretch of
    * conversation a moderation bot was granted to see, silently and forever.
-   * Coming back to the same id and finding nothing new is the visible failure;
-   * quietly moving on is not.
    *
    * A row that is unopenable for any other reason — unsigned, wrongly signed,
-   * never sealed — is skipped, because no amount of waiting changes it.
+   * never sealed, a key row that does not open, a version that never came
+   * while members wrote past it — is skipped, because no amount of waiting
+   * changes it. Use {@link readSince} to move a cursor past those too.
    */
   async since(afterId: number): Promise<ChannelMessage[]> {
-    const rows = await this.session.select<MessageRow>(
-      'messages?select=id,channel_id,sender_id,ciphertext,nonce,signature,' +
-        `key_version,created_at&channel_id=eq.${this.channelId}` +
-        `&id=gt.${afterId}&order=id.asc`,
-    );
+    return (await this.readSince(afterId)).messages;
+  }
 
-    const out: ChannelMessage[] = [];
-    for (const row of rows) {
+  /** {@link since}, saying where the next read starts. */
+  async readSince(afterId: number): Promise<ChannelPage> {
+    const rows = await this.session.select<MessageRow>(
+      `messages?select=${COLUMNS}&channel_id=eq.${this.channelId}` +
+        `&id=gt.${afterId}&order=id.asc&limit=${PAGE}`,
+    );
+    const messages: ChannelMessage[] = [];
+    let readTo = afterId;
+    let more = rows.length >= PAGE;
+    for (let at = 0; at < rows.length; at++) {
+      const row = rows[at];
       if (row.sender_id && row.signature && row.key_version >= 1) {
-        if (!(await this.#keyFor(row.key_version))) break;
+        const held = await this.#keyFor(row.key_version);
+        if (held === 'not-yet') {
+          const later = rows.slice(at + 1).map((r) => r.key_version);
+          if (!this.#givenUpOn(row.key_version, later)) {
+            more = false;
+            break;
+          }
+        }
       }
       const message = await this.#open(row);
-      if (message) out.push(message);
+      if (message) messages.push(message);
+      readTo = row.id;
     }
-    return out;
+    return { messages, readTo, more };
+  }
+
+  /** One message by id, opened, or null when it is gone or does not open. What
+   *  an edit's ring is answered with. */
+  async readOne(id: number): Promise<ChannelMessage | null> {
+    const rows = await this.session.select<MessageRow>(
+      `messages?select=${COLUMNS}&channel_id=eq.${this.channelId}&id=eq.${id}`,
+    );
+    return rows.length === 0 ? null : this.#open(rows[0]);
+  }
+
+  /** What went wrong reading this channel since last asked, for the bot to report. */
+  takeProblems(): string[] {
+    const problems = this.#problems;
+    this.#problems = [];
+    return problems;
+  }
+
+  /**
+   * Whether to stop waiting for [version]: {@link STALL_LIMIT_MS} has passed
+   * with rows after it under versions this bot holds. Waiting starts over when
+   * there are none, which is a rotation nobody has written past yet.
+   */
+  #givenUpOn(version: number, later: number[]): boolean {
+    if (!later.some((v) => this.#keys.has(v))) {
+      this.#stalled = null;
+      return false;
+    }
+    if (this.#stalled?.version !== version) {
+      this.#stalled = { version, since: Date.now() };
+      return false;
+    }
+    if (Date.now() - this.#stalled.since < STALL_LIMIT_MS) return false;
+    this.#stalled = null;
+    this.#unopenable.add(version);
+    this.#problems.push(
+      `channel ${this.channelId}: no key arrived for version ${version} while members wrote ` +
+        'past it; its messages are skipped',
+    );
+    return true;
+  }
+
+  /** For the test: as if the stall began [ms] earlier. */
+  backdateStallForTest(ms: number): void {
+    if (this.#stalled) this.#stalled.since -= ms;
   }
 
   /**
@@ -165,28 +275,29 @@ export class ChannelReader {
     // and nothing to open — the policy withholds them anyway.
     if (!row.sender_id || !row.signature || row.key_version < 1) return null;
 
+    const held = await this.#keyFor(row.key_version);
+    if (typeof held === 'string') return null;
+
+    const payload = signedPayload(
+      this.channelId,
+      row.key_version,
+      row.nonce,
+      row.ciphertext,
+    );
+    // A failed request is passed up, so the pass stops short of this row
+    // and reads it again; only a row that will never verify is left out.
+    if (!(await this.#senders.signedBy(row.sender_id, payload, row.signature))) {
+      return null;
+    }
     try {
-      const key = await this.#keyFor(row.key_version);
-      if (!key) return null;
-
-      const payload = signedPayload(
-        this.channelId,
-        row.key_version,
-        row.nonce,
-        row.ciphertext,
-      );
-      const senderKey = await this.#senders.publicKeyFor(row.sender_id);
-      if (!senderKey || !verifySignature(payload, row.signature, senderKey)) {
-        return null;
-      }
-
       return {
         id: row.id,
         channelId: row.channel_id,
         senderId: row.sender_id,
-        text: decodeBody(open(row.ciphertext, row.nonce, key)),
+        text: decodeBody(open(row.ciphertext, row.nonce, held.key)),
         sentAt: row.created_at,
         keyVersion: row.key_version,
+        ...(row.edited_at ? { editedAt: row.edited_at } : {}),
       };
     } catch {
       return null;
@@ -202,12 +313,17 @@ export class ChannelReader {
    * round trips forever. It keeps retrying rather than giving up: the seal
    * arrives whenever the next member opens the channel, which may be hours.
    */
-  async #keyFor(version: number): Promise<Buffer | null> {
-    const cached = this.#keys.get(version);
-    if (cached) return cached;
-    if (Date.now() - this.#loadedAt < KEY_REFETCH_MS) return null;
+  async #keyFor(version: number): Promise<Held> {
+    const held = (): Held | null => {
+      const key = this.#keys.get(version);
+      if (key) return { key };
+      return this.#unopenable.has(version) ? 'unopenable' : null;
+    };
+    const known = held();
+    if (known) return known;
+    if (Date.now() - this.#loadedAt < KEY_REFETCH_MS) return 'not-yet';
     await this.#loadKeys();
-    return this.#keys.get(version) ?? null;
+    return held() ?? 'not-yet';
   }
 
   async #loadKeys(): Promise<void> {
@@ -220,9 +336,19 @@ export class ChannelReader {
       if (this.#keys.has(row.key_version)) continue;
       try {
         this.#keys.set(row.key_version, unwrapKey(this.session.chatIdentity, row));
+        this.#unopenable.delete(row.key_version);
       } catch {
-        // Sealed to a chat key this bot no longer has. Skipping it leaves that
-        // version unreadable rather than taking the whole channel down.
+        // Sealed to a chat key this bot no longer has, or nonsense: that
+        // version's rows are skipped rather than waited on, and said. Waited
+        // on, any member could stall a moderation bot for good by sealing it
+        // garbage.
+        if (!this.#unopenable.has(row.key_version)) {
+          this.#unopenable.add(row.key_version);
+          this.#problems.push(
+            `channel ${this.channelId}: the key sealed for this bot at version ` +
+              `${row.key_version} does not open; its messages are skipped`,
+          );
+        }
       }
     }
   }

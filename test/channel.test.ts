@@ -229,3 +229,69 @@ test('the keyring is fetched once, not once per message', async () => {
   const fetches = f.queries.filter((q) => q.startsWith('channel_keyring?'));
   assert.equal(fetches.length, 1);
 });
+
+function row(id: number, fields: Record<string, unknown>) {
+  return { id, channel_id: CHANNEL, sender_id: MEMBER, created_at: '2026-11-29T00:00:00Z', ...fields };
+}
+
+test('a key row that does not open is skipped and said, not waited on', async () => {
+  // Waited on, any member could stall a moderation bot for good by sealing it
+  // nonsense.
+  const identity = deriveChatIdentity(randomBytes(32), 'localhost');
+  const author = member();
+  const f = fixture(identity, author.publicKey);
+  const two = randomBytes(32);
+  f.keyring.push({ key_version: 2, ...wrapFor(identity, two) });
+  const stranger = deriveChatIdentity(randomBytes(32), 'localhost');
+  f.keyring.push({ key_version: 3, ...wrapFor(stranger, randomBytes(32)) });
+  f.rows.push(row(9, sealed('before', two, 2, author)));
+  f.rows.push(row(10, sealed('sealed to nonsense', randomBytes(32), 3, author)));
+  f.rows.push(row(11, sealed('after', two, 2, author)));
+  const page = await f.reader.readSince(0);
+  assert.deepEqual(page.messages.map((m) => m.id), [9, 11]);
+  assert.equal(page.readTo, 11);
+  assert.match(f.reader.takeProblems()[0], /version 3/);
+});
+
+test('a version that never comes, with members writing past it, is given up on', async () => {
+  const identity = deriveChatIdentity(randomBytes(32), 'localhost');
+  const author = member();
+  const f = fixture(identity, author.publicKey);
+  const two = randomBytes(32);
+  f.keyring.push({ key_version: 2, ...wrapFor(identity, two) });
+  f.rows.push(row(9, sealed('bogus', randomBytes(32), 999_999, author)));
+  f.rows.push(row(10, sealed('still talking', two, 2, author)));
+  const first = await f.reader.readSince(0);
+  assert.deepEqual(first.messages, [], 'waits at first');
+  assert.equal(first.readTo, 0);
+  f.reader.backdateStallForTest(5 * 60_000);
+  const later = await f.reader.readSince(0);
+  assert.deepEqual(later.messages.map((m) => m.id), [10]);
+  assert.match(f.reader.takeProblems()[0], /999999/);
+});
+
+test('rows that never open still move the read on', async () => {
+  // A cursor moved only by what opened stood still behind a page of them.
+  const identity = deriveChatIdentity(randomBytes(32), 'localhost');
+  const author = member();
+  const f = fixture(identity, author.publicKey);
+  const two = randomBytes(32);
+  f.keyring.push({ key_version: 2, ...wrapFor(identity, two) });
+  f.rows.push(row(9, sealed('forged', two, 2, member())));
+  f.rows.push(row(10, { ciphertext: 'build passed', nonce: '', signature: null, key_version: 0, sender_id: null }));
+  const page = await f.reader.readSince(0);
+  assert.deepEqual(page.messages, []);
+  assert.equal(page.readTo, 10);
+});
+
+test('an edited message reads back as edited', async () => {
+  const identity = deriveChatIdentity(randomBytes(32), 'localhost');
+  const author = member();
+  const f = fixture(identity, author.publicKey);
+  const two = randomBytes(32);
+  f.keyring.push({ key_version: 2, ...wrapFor(identity, two) });
+  f.rows.push(row(7, { ...sealed('now the bad words', two, 2, author), edited_at: '2026-11-29T20:00:00Z' }));
+  const message = await f.reader.readOne(7);
+  assert.equal(message?.text, 'now the bad words');
+  assert.equal(message?.editedAt, '2026-11-29T20:00:00Z');
+});

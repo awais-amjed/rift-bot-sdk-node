@@ -13,6 +13,7 @@ export {
   VoiceConnection,
   joinVoice,
   MUSIC_BITRATE,
+  type MediaKey,
   type PlayOptions,
   type VoiceOptions,
 } from './voice.ts';
@@ -22,6 +23,7 @@ export {
   decodeBody,
   encodeBody,
   type DirectMessage,
+  type DmPage,
 } from './dm.ts';
 export {
   SAMPLE_RATE,
@@ -30,7 +32,7 @@ export {
   FRAME_SAMPLES,
   audioFrames,
 } from './audio_frames.ts';
-export { ChannelReader, type ChannelMessage } from './channel.ts';
+export { ChannelReader, type ChannelMessage, type ChannelPage } from './channel.ts';
 export {
   RealtimeListener,
   type RealtimeEvent,

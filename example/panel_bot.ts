@@ -56,7 +56,7 @@ function draw(poll: Poll): PanelBlock[] {
 await session.login();
 await session.publishManifest({
   description: 'Runs a poll on a panel',
-  commands: [{ name: 'poll', description: 'Start a poll', usage: '/poll <question>' }],
+  commands: [{ name: 'poll', description: 'Start a poll', usage: '<question>' }],
 });
 
 await bot.listen(async (message) => {

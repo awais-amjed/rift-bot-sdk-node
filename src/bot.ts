@@ -5,6 +5,7 @@ import { imageInfo } from './image.ts';
 import { BotError, renewDelayMs, type BotSession } from './session.ts';
 import { VOICE_KEY_EVENT, joinVoice, type VoiceConnection, type VoiceOptions } from './voice.ts';
 import { DirectMessages, type DirectMessage } from './dm.ts';
+import { SenderKeys } from './verify.ts';
 import { RealtimeListener } from './realtime.ts';
 import { ChannelReader, type ChannelMessage } from './channel.ts';
 import {
@@ -88,6 +89,75 @@ export interface EditPanelOptions {
   readonly call?: string;
 }
 
+/**
+ * How far behind its cursor a command or DM read looks again. Ids are taken
+ * when a row is inserted and seen when it commits, so 101 can be read before
+ * 100 commits; a cursor at 101 skipped 100 for good. Smaller than
+ * {@link PAGE}, so the stretch looked at again can never fill a read.
+ */
+const OVERLAP = 100;
+
+/** The most command rows one read asks for. */
+const PAGE = 500;
+
+/** At most this many askers' suggestions are worked out at once: who asks is
+ *  the asking client's claim, and one member naming a fresh asker each time
+ *  started a lookup for every one. */
+const MAX_SUGGESTING = 8;
+
+/** What the database rings when a channel message is edited or deleted. */
+const MESSAGE_CHANGED_EVENT = 'message_changed';
+/** The same for a DM. */
+const DM_CHANGED_EVENT = 'dm_changed';
+
+/**
+ * A cursor that looks back {@link OVERLAP} ids and remembers what it handed on
+ * there, so nothing is delivered twice. Never behind where it started: what
+ * was there before `listen` is a backlog, not news.
+ */
+class Cursor {
+  start: number;
+  after: number;
+  readonly delivered = new Set<number>();
+
+  constructor(after = 0) {
+    this.start = after;
+    this.after = after;
+  }
+
+  /** Where the next read starts. */
+  get floor(): number {
+    return Math.max(this.after - OVERLAP, this.start);
+  }
+
+  /** Whether [id] is new; marks it delivered. */
+  take(id: number): boolean {
+    if (id <= this.floor || this.delivered.has(id)) return false;
+    this.delivered.add(id);
+    this.after = Math.max(this.after, id);
+    for (const old of this.delivered) if (old <= this.floor) this.delivered.delete(old);
+    return true;
+  }
+
+  /** Move past rows a read looked at and left out: they never open. */
+  readTo(id: number): void {
+    this.after = Math.max(this.after, id);
+  }
+}
+
+/** The edit each message was last handed on at, so a ring for something else
+ *  about it (a reaction, a pin) hands nothing on. */
+class Edits {
+  readonly #seen = new Map<number, string>();
+
+  isNew(id: number, editedAt: string): boolean {
+    if (this.#seen.get(id) === editedAt) return false;
+    if (this.#seen.size >= 1000) this.#seen.clear();
+    this.#seen.set(id, editedAt);
+    return true;
+  }
+}
+
 /** A panel row's `blocks` column: `live` only when it is, and `call` only on a live one. */
 function panelBlocks(blocks: PanelBlock[], options: EditPanelOptions): Record<string, unknown> {
   if (!options.live) return { v: 1, blocks };
@@ -122,8 +192,12 @@ export class Bot {
   /// message, its reaction, an edit — costs one pass rather than one each.
   #queued: ReturnType<typeof setTimeout> | null = null;
 
-  #lastSeen = 0;
-  #lastDm = 0;
+  #commands = new Cursor();
+  #dmCursor = new Cursor();
+  readonly #dmEdits = new Edits();
+  /** Edits rung since the last pass, for it to read again. */
+  #rung: { messages: { channelId: string; id: number }[]; dms: number[] } = { messages: [], dms: [] };
+  readonly #senders: SenderKeys;
   #timer: NodeJS.Timeout | null = null;
   /// When the session is signed in again, a little before it runs out.
   #renewal: NodeJS.Timeout | null = null;
@@ -141,6 +215,10 @@ export class Bot {
   /// point or plays a track, it is a wrong answer. Found by pressing a button
   /// once and watching a poll go up by two.
   #draining = false;
+  /** Set by a drain asked for while one runs, for that one to go round again:
+   *  thrown away, a command committed after its read waited for the next
+   *  poll, half a minute. */
+  #again = false;
 
   #onDirectMessage: ((message: DirectMessage) => void | Promise<void>) | null = null;
 
@@ -164,6 +242,7 @@ export class Bot {
       reader: ChannelReader;
       lastSeen: number;
       handler: (message: ChannelMessage) => void | Promise<void>;
+      edits: Edits;
     }
   >();
 
@@ -178,12 +257,15 @@ export class Bot {
     this.pollMs = pollMs;
     this.#useRealtime = options.realtime ?? true;
     this.dms = new DirectMessages(session);
+    this.#senders = new SenderKeys(session);
   }
 
   /**
    * Answer direct messages too.
    *
-   * Call before {@link listen}. A DM to a bot is private from the *server* as
+   * Best before {@link listen}; added after, it hears what arrives from then
+   * on. A DM edited after it was handed on is handed on again, with
+   * `editedAt` set. A DM to a bot is private from the *server* as
    * well as from every member (BOTS.md §3) — it is sealed to the two of you and
    * nothing else can read it, which is exactly why it is the one place a bot
    * does real chat crypto rather than writing plaintext.
@@ -204,7 +286,9 @@ export class Bot {
    * than an admin allowed.
    *
    * Reading starts from *now*, like {@link listen}. Scrollback before the grant
-   * is not readable at all — the keys for it were never sealed to this bot.
+   * is not readable at all — the keys for it were never sealed to this bot. A
+   * message edited after it was handed on is handed on again, with `editedAt`
+   * set: one seen only as first posted could be edited into anything.
    */
   async watchChannel(
     channelId: string,
@@ -225,6 +309,7 @@ export class Bot {
       reader,
       lastSeen: await reader.newestId(),
       handler,
+      edits: new Edits(),
     });
     return grantedFrom;
   }
@@ -254,6 +339,7 @@ export class Bot {
       this.#suggesting.set(request.from, request);
       return;
     }
+    if (this.#suggesting.size >= MAX_SUGGESTING) return; // The next keystroke asks again.
     this.#suggesting.set(request.from, null);
     void this.#answer(request);
   }
@@ -267,7 +353,7 @@ export class Bot {
         suggestionsPayload(request, this.session.userId ?? '', items),
       );
     } catch (error) {
-      this.#reportError(new BotError(`suggestions for /${request.command}: ${(error as Error).message}`));
+      this.#reportError(new BotError(`suggestions for /${request.command}: ${messageOf(error)}`, undefined, { cause: error }));
     } finally {
       const next = this.#suggesting.get(request.from);
       if (next) {
@@ -290,12 +376,19 @@ export class Bot {
     this.#onError = handler;
   }
 
-  #reportError(error: BotError): void {
+  #reportError(error: unknown): void {
+    const botError = asBotError(error);
     if (this.#onError) {
-      this.#onError(error);
+      // An `onError` that throws must not take the process with it: this is
+      // called from timers and sockets, where nothing would catch it.
+      try {
+        this.#onError(botError);
+      } catch (thrown) {
+        console.error(`[rift] onError threw: ${messageOf(thrown)}`);
+      }
       return;
     }
-    console.error(`[rift] ${error.message}`);
+    console.error(`[rift] ${botError.message}`);
   }
 
   /**
@@ -314,19 +407,29 @@ export class Bot {
    * and a bot that missed one and waited for the next would have stopped
    * working without saying so.
    */
+  ///
+  /// Everything that can fail is done before anything starts, so an error
+  /// here leaves nothing running. A second `listen` is refused.
   async listen(onMessage: (message: BotMessage) => void | Promise<void>): Promise<void> {
+    if (this.#timer) throw new BotError('this bot is already listening');
     await this.session.login();
     // So members can seal this bot things — today that means its media key for
     // an encrypted call. Idempotent, and a bot that skipped it would simply
     // never appear in the sealing loop.
     await this.session.publishChatKey();
-    this.#lastSeen = await this.#newestId();
-    if (this.#onDirectMessage) this.#lastDm = await this.dms.newestId();
+    const newestCommand = await this.#newestId();
+    // Read whether or not a DM handler is set yet, so one added later starts
+    // from here rather than from every DM the bot ever had.
+    const newestDm = await this.dms.newestId();
+    const presence = this.#useRealtime ? await this.#presenceEntry() : null;
+    if (this.#timer) throw new BotError('this bot is already listening');
+    this.#commands = new Cursor(newestCommand);
+    this.#dmCursor = new Cursor(newestDm);
     this.#timer = setInterval(() => void this.#drain(onMessage), this.pollMs);
     this.#renewSoon();
-    if (this.#useRealtime) {
+    if (presence) {
       this.#startRealtime(onMessage);
-      await this.#startPresence();
+      this.#startPresence(presence);
     }
   }
 
@@ -357,7 +460,7 @@ export class Bot {
     this.#renewal = setTimeout(() => {
       this.#renewal = null;
       this.renewSession().catch((error) => {
-        this.#reportError(error instanceof BotError ? error : new BotError(String(error)));
+        this.#reportError(error);
         if (this.#timer) this.#renewSoon();
       });
     }, renewDelayMs(this.session.token ?? '', Date.now()));
@@ -404,6 +507,16 @@ export class Bot {
           }
           return;
         }
+        // An edit: that one row is read again in the next pass.
+        const { message_id: id, channel_id: channelId } = event.payload as {
+          message_id?: unknown;
+          channel_id?: unknown;
+        };
+        if (event.event === MESSAGE_CHANGED_EVENT && typeof id === 'number' && typeof channelId === 'string') {
+          this.#rung.messages.push({ channelId, id });
+        } else if (event.event === DM_CHANGED_EVENT && typeof id === 'number') {
+          this.#rung.dms.push(id);
+        }
         return this.#soon(onMessage);
       },
       onError: (error) => this.#reportError(new BotError(error.message)),
@@ -411,22 +524,25 @@ export class Bot {
     this.#realtime.start();
   }
 
-  /**
-   * Be online: announce this bot on the server's presence topic, the entry a
-   * member's app reads `userId` and `displayName` from.
-   */
-  async #startPresence(): Promise<void> {
+  /** What this bot announces on the server's presence topic: the entry a
+   *  member's app reads `userId` and `displayName` from. */
+  async #presenceEntry(): Promise<{ userId: string; displayName: string } | null> {
     const userId = this.session.userId;
-    if (userId === null) return;
+    if (userId === null) return null;
     const rows = await this.session.select<{ display_name: string | null }>(
       `users?select=display_name&id=eq.${userId}`,
     );
+    return { userId, displayName: rows[0]?.display_name ?? '' };
+  }
+
+  /** Be online: announce [presence] on the server's presence topic. */
+  #startPresence(presence: { userId: string; displayName: string }): void {
     this.#presence = new RealtimeListener({
       url: this.session.url,
       anonKey: this.session.anonKey,
       token: this.session.token ?? '',
       topic: `presence:${this.session.serverId}`,
-      presence: { userId, displayName: rows[0]?.display_name ?? '' },
+      presence,
       onEvent: () => {},
       onError: (error) => this.#reportError(new BotError(error.message)),
     });
@@ -511,7 +627,8 @@ export class Bot {
    * where redrawing it to say so would leave a row behind for nothing.
    */
   async deletePanel(panelId: number): Promise<void> {
-    await this.session.remove(`messages?id=eq.${panelId}`);
+    // Fails with the code `not_found` when there was no such panel of this bot's.
+    await this.session.removeOne(`messages?id=eq.${panelId}`);
   }
 
   /**
@@ -613,7 +730,8 @@ export class Bot {
    * only by this call. A text bot never loads a WebRTC stack.
    */
   joinVoice(channelId: string, options?: VoiceOptions): Promise<VoiceConnection> {
-    return joinVoice(this.session, channelId, options, (listener) => {
+    const withErrors = { onError: (error: BotError) => this.#reportError(error), ...options };
+    return joinVoice(this.session, channelId, withErrors, (listener) => {
       this.#voiceKeyListeners.add(listener);
       return () => this.#voiceKeyListeners.delete(listener);
     });
@@ -628,6 +746,9 @@ export class Bot {
    *
    * Pass `live` (and `call`) on every redraw of a live panel: a redraw without
    * it takes the panel out of the bar and back into the history.
+   *
+   * Fails, with the code `not_found`, when the panel is gone (a moderator
+   * deleted it) or is not this bot's: post a new one.
    */
   async editPanel(
     channelId: string,
@@ -636,77 +757,203 @@ export class Bot {
     options: EditPanelOptions = {},
   ): Promise<void> {
     void channelId;
-    await this.session.patch(`messages?id=eq.${panelId}`, {
+    await this.session.patchOne(`messages?id=eq.${panelId}`, {
       blocks: panelBlocks(blocks, options),
     });
   }
 
+  /**
+   * One pass over everything this bot can hear, and nothing ever escapes it:
+   * it is called from a timer and a socket, where a rejection nobody catches
+   * ends the process. One at a time; a drain asked for while one runs makes
+   * that one go round again.
+   */
   async #drain(onMessage: (message: BotMessage) => void | Promise<void>): Promise<void> {
-    if (this.#draining) return;
+    if (this.#draining) {
+      this.#again = true;
+      return;
+    }
     this.#draining = true;
     try {
-      const rows = await this.session.select<Record<string, unknown>>(
-        'messages?select=id,channel_id,sender_id,ciphertext,action_id,action_value,reply_to' +
-          `&to_bot=eq.${this.session.userId}&id=gt.${this.#lastSeen}&order=id.asc`,
-      );
-      for (const row of rows) {
-        this.#lastSeen = row.id as number;
-        await onMessage({
-          id: row.id as number,
-          channelId: row.channel_id as string,
-          senderId: row.sender_id as string,
-          text: (row.ciphertext as string) ?? '',
-          actionId: (row.action_id as string) ?? undefined,
-          actionValue: (row.action_value as string) ?? undefined,
-          panelId: (row.reply_to as number) ?? undefined,
-        });
-      }
-
-      // The same tick, not a second timer: one cursor per source, but one
-      // drain, so a slow handler cannot let the two overlap each other.
-      const handler = this.#onDirectMessage;
-      if (handler) {
-        for (const dm of await this.dms.since(this.#lastDm)) {
-          this.#lastDm = dm.id;
-          await handler(dm);
+      let renewed = false;
+      do {
+        this.#again = false;
+        const errors = await this.#drainOnce(onMessage);
+        // A session expires an hour after it is minted, and the only recovery
+        // is the one that needs no state: sign again with the key the seed
+        // derives, and go round once more for what the refusal held up.
+        //
+        // An expired session and nothing else. Not 403, which is RLS refusing
+        // on the merits and will refuse again after a fresh login; and **not**
+        // a `BotError` with no status, which is this SDK's own — "no media key
+        // for this channel yet" is the one a summoned bot hits, and sending it
+        // round the login path is how it stayed invisible.
+        let expired = false;
+        for (const error of errors) {
+          if (error instanceof BotError && error.isExpiredSession) expired = true;
+          else this.#reportError(error);
         }
-      }
-
-      for (const watch of this.#watched.values()) {
-        // Advanced by what came back, not by the newest row on the server:
-        // `since` stops at a message whose key has not been sealed for this bot
-        // yet, and jumping the cursor past it would drop that stretch of the
-        // conversation for good. Standing still is the recoverable failure.
-        for (const message of await watch.reader.since(watch.lastSeen)) {
-          watch.lastSeen = message.id;
-          await watch.handler(message);
+        if (expired && !renewed) {
+          renewed = true;
+          try {
+            await this.renewSession();
+            this.#again = true;
+          } catch (error) {
+            // Reported, and the next tick tries again. Thrown from here, a
+            // login that failed while the server restarted ended the bot.
+            this.#reportError(error);
+          }
         }
-      }
+      } while (this.#again);
     } catch (error) {
-      if (!(error instanceof BotError)) throw error;
-
-      // A session expires an hour after it is minted, and the only recovery is
-      // the one that needs no state: sign again with the key the seed derives.
-      // Swallowing *that* tick is right — the next one retries, and the
-      // commands are still in the database waiting.
-      //
-      // 401 and nothing else. Not 403, which is RLS refusing on the merits and
-      // will refuse again after a fresh login; and **not** a `BotError` with no
-      // status, which is this SDK's own — "no media key for this channel yet"
-      // is the one a summoned bot hits, and sending it round the login path is
-      // how it stayed invisible.
-      if (error.status === 401) {
-        await this.renewSession();
-        return;
-      }
-
-      // Everything else is a refusal worth hearing about. It used to go down
-      // the same path, so the bot logged in again and carried on in silence —
-      // and a bot that could not do the thing it was asked looked exactly like
-      // a bot nobody had asked. Found by summoning one into an empty call.
       this.#reportError(error);
     } finally {
       this.#draining = false;
+    }
+  }
+
+  /**
+   * Every source, each on its own: one that fails is reported, and the others
+   * are still read. A handler that throws is reported and the rows after it
+   * are still handed on: its row is not given again.
+   */
+  async #drainOnce(onMessage: (message: BotMessage) => void | Promise<void>): Promise<unknown[]> {
+    const errors: unknown[] = [];
+    const run = async (handler: () => void | Promise<void>) => {
+      try {
+        await handler();
+      } catch (error) {
+        // A handler's own call refused for an expired session signs the bot
+        // in again, as the poll's would; anything else is the handler's.
+        if (error instanceof BotError && error.isExpiredSession) errors.push(error);
+        else this.#reportError(error);
+      }
+    };
+
+    try {
+      for (;;) {
+        const more = await this.#drainCommands(onMessage, run);
+        if (!more) break;
+      }
+    } catch (error) {
+      errors.push(error);
+    }
+
+    // The same tick, not a second timer: one cursor per source, but one
+    // drain, so a slow handler cannot let the two overlap each other.
+    const dmHandler = this.#onDirectMessage;
+    if (dmHandler) {
+      try {
+        for (;;) {
+          const page = await this.dms.readSince(this.#dmCursor.floor);
+          for (const dm of page.messages) {
+            if (this.#dmCursor.take(dm.id)) await run(() => dmHandler(dm));
+          }
+          this.#dmCursor.readTo(page.readTo);
+          if (!page.more) break;
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    for (const watch of this.#watched.values()) {
+      // Advanced by what was settled, not by the newest row on the server: a
+      // read stops at a message whose key has not been sealed for this bot
+      // yet, and jumping the cursor past it would drop that stretch of the
+      // conversation for good. Rows that will never open move it on.
+      try {
+        for (;;) {
+          const page = await watch.reader.readSince(watch.lastSeen);
+          for (const problem of watch.reader.takeProblems()) this.#reportError(new BotError(problem));
+          watch.lastSeen = page.readTo;
+          for (const message of page.messages) await run(() => watch.handler(message));
+          if (!page.more) break;
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    await this.#drainEdits(errors, run);
+    return errors;
+  }
+
+  /**
+   * Commands and presses, each checked against its sender's signature as
+   * channel rows and DMs are: the one thing every bot acts on rested on the
+   * server's insert policy alone. One that fails is dropped without a word, as
+   * the app drops one. True when the page was full and more may wait.
+   */
+  async #drainCommands(
+    onMessage: (message: BotMessage) => void | Promise<void>,
+    run: (handler: () => void | Promise<void>) => Promise<void>,
+  ): Promise<boolean> {
+    const cursor = this.#commands;
+    const rows = await this.session.select<Record<string, unknown>>(
+      'messages?select=id,channel_id,sender_id,ciphertext,nonce,key_version,signature,' +
+        'action_id,action_value,reply_to' +
+        `&to_bot=eq.${this.session.userId}&id=gt.${cursor.floor}&order=id.asc&limit=${PAGE}`,
+    );
+    for (const row of rows) {
+      const id = row.id as number;
+      if (id <= cursor.floor || cursor.delivered.has(id)) continue;
+      const text = (row.ciphertext as string | null) ?? '';
+      const channelId = row.channel_id as string;
+      const senderId = row.sender_id as string;
+      const signature = row.signature as string | null;
+      const payload = signedPayload(
+        channelId,
+        (row.key_version as number | null) ?? 0,
+        (row.nonce as string | null) ?? '',
+        text,
+      );
+      const signed = signature ? await this.#senders.signedBy(senderId, payload, signature) : false;
+      // Settled either way: a forged row does not become genuine.
+      cursor.take(id);
+      if (!signed) continue;
+      await run(() =>
+        onMessage({
+          id,
+          channelId,
+          senderId,
+          text,
+          actionId: (row.action_id as string) ?? undefined,
+          actionValue: (row.action_value as string) ?? undefined,
+          panelId: (row.reply_to as number) ?? undefined,
+        }),
+      );
+    }
+    return rows.length >= PAGE;
+  }
+
+  /** Hand on again what was edited since it was delivered, `editedAt` set.
+   *  Only behind the cursor: a row past it arrives with the next read. */
+  async #drainEdits(errors: unknown[], run: (handler: () => void | Promise<void>) => Promise<void>): Promise<void> {
+    const rung = this.#rung;
+    this.#rung = { messages: [], dms: [] };
+    for (const { channelId, id } of rung.messages) {
+      const watch = this.#watched.get(channelId);
+      if (!watch || id > watch.lastSeen) continue;
+      try {
+        const message = await watch.reader.readOne(id);
+        if (message?.editedAt && watch.edits.isNew(id, message.editedAt)) {
+          await run(() => watch.handler(message));
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    const dmHandler = this.#onDirectMessage;
+    if (!dmHandler) return;
+    for (const id of rung.dms) {
+      if (id > this.#dmCursor.after || id <= this.#dmCursor.start) continue;
+      try {
+        const dm = await this.dms.readOne(id);
+        if (dm?.editedAt && this.#dmEdits.isNew(id, dm.editedAt)) await run(() => dmHandler(dm));
+      } catch (error) {
+        errors.push(error);
+      }
     }
   }
 
@@ -743,4 +990,13 @@ export class Bot {
       ...(ephemeralFor ? { ephemeral_for: ephemeralFor } : {}),
     });
   }
+}
+
+/** Anything thrown, as the error `onError` is given. */
+function asBotError(error: unknown): BotError {
+  return error instanceof BotError ? error : new BotError(messageOf(error), undefined, { cause: error });
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

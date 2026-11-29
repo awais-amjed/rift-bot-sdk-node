@@ -15,10 +15,11 @@ compile. And a bot needs exactly four primitives — HMAC-SHA256, an Ed25519
 keypair from a seed, one signature, and base64 — all of which `node:crypto` has
 had for years.
 
-There is **no Argon2id here at all**, and no X25519 or AES-GCM outside
-`src/sealed.ts`: a bot never holds a channel key, so the only thing it ever
-opens is the one key a member seals for it — its own media key for an encrypted
-call. Everything else is `src/crypto.ts`, about a hundred lines.
+There is **no Argon2id here at all**. X25519 and AES-GCM are in three places:
+`src/sealed.ts` opens a key a member seals for the bot (its media key in a call,
+or a channel key an admin granted it), `src/dm.ts` seals and opens its DMs, and
+`src/verify.ts` opens a message under one of those keys. The key ladder and the
+signing are `src/crypto.ts`, about a hundred lines.
 
 The one piece of TypeScript this package avoids is a constructor parameter
 property, which is the only syntax that needs code generation rather than
@@ -78,10 +79,11 @@ const from = await bot.watchChannel(channelId, async (message) => {
 if (from === null) throw new Error('this bot was never granted that channel');
 ```
 
-Call it before `listen`. **Check for null** — an ungranted bot polls forever and
-receives nothing, which looks exactly like a quiet channel.
+Call it before `listen`, or from a handler later (a `/watch` command). **Check
+for null** — an ungranted bot polls forever and receives nothing, which looks
+exactly like a quiet channel.
 
-Three things it does that are easy to get wrong by hand:
+Things it does that are easy to get wrong by hand:
 
 - **Every signature is checked** before a message reaches your handler. A bot
   acting on a row that is not from who it claims is the whole attack.
@@ -89,6 +91,14 @@ Three things it does that are easy to get wrong by hand:
   this bot yet. A rotation is sealed by the next member to open the channel, so
   a version can exist for a moment before its key does — and a cursor that
   jumped that gap would drop exactly the stretch you were granted to see.
+- **It does not wait for what will never come.** A key row sealed to it that
+  does not open is skipped, and so is a key version that never arrives while
+  members write on past it (after five minutes). Both are reported through
+  `onError`. Waited for, one member sealing nonsense, or stamping one message
+  with a version the channel never had, stalled a moderation bot for good.
+- **An edit arrives too.** A message edited after it reached your handler
+  reaches it again, with `editedAt` set: a bot that saw only the first version
+  could be dodged by posting something harmless and editing it.
 - **Nothing arrives from before the grant.** Not a policy you have to trust: the
   keys for it were never sealed to this bot.
 
@@ -284,10 +294,11 @@ edited in place:
 | `test/wire_vectors.json` | `tool/gen_wire_vectors.dart` | the numbers |
 | `WIRE.md` | written by hand | the formats |
 
-`rift_crypto` is the reference implementation. Its generator writes both this
-copy and the app's, in one run, so the two cannot be refreshed apart — which is
-the whole point, because a vendored copy that could go stale would let this
-package pass its tests against a contract nobody uses any more.
+`rift_crypto` is the reference implementation. Its generator writes the app's
+vectors and copies its `WIRE.md` here, both in one run, so a format change made
+with both repositories checked out reaches this copy with it. A copy can still
+fall behind when the app's `WIRE.md` changes without the generator being run
+(it did, from Oct 28 to Nov 29 2026), so run it before releasing this package.
 
 `WIRE.md` is the complete specification a second implementation has to match.
 `BOTS.md` and `ARCHITECTURE.md` are referenced throughout the source for the
@@ -323,7 +334,11 @@ for you.
 Incoming DMs are **opened and signature-checked before they reach your
 handler**, and a row that fails either is dropped rather than passed on. A bot
 acting on a message that is not from who it claims is the whole attack, and it
-is not a decision worth leaving to each bot author.
+is not a decision worth leaving to each bot author. Commands and button presses
+are checked the same way, against the signature the member's app puts on them.
+
+A DM edited after it reached your handler reaches it again, with `editedAt`
+set.
 
 ## Voice
 
@@ -347,6 +362,14 @@ mono. Rift's
 desktop clients play up to about 15 kHz (see the app's CALLS.md, *How a
 call is played out on the desktop*), so that is the ceiling a listener hears
 whatever is sent.
+
+Each `play()` publishes a track and takes it down when it ends. One plays at a
+time: a second `play()` while one runs is refused, and `voice.stop()` then
+`voice.play(next)` is a skip, the new one waiting the moment it takes the
+stopped one to take its track down. A stop ends the stream it was playing (a
+Node stream is destroyed, which ends an `ffmpeg` writing into it) and empties
+what was queued. Up to 0.2.3 every play left its track up, sending silence
+until the bot left, and a stop then a play could run both songs at once.
 
 `voice.stats()` hands back WebRTC's own figures for the connection — what is
 actually going out, at what bitrate, with which codec settings. Look there
@@ -451,9 +474,17 @@ token that ran out while the bot was asleep — is joined again and the bot
 announced again. A bot that waited for a refusal instead went offline an hour
 after every start (fixed in 0.2.1). The poll still signs in again on a 401, and
 a call of your own can get one first — the machine slept through the renewal —
-so catch a `BotError` with `status === 401`, call `bot.renewSession()`, and try
-once more. Calling `session.login()` instead leaves the socket on the old
-token.
+so catch a `BotError` with `isExpiredSession` (or `status === 401`), call
+`bot.renewSession()`, and try once more. Calling `session.login()` instead
+leaves the socket on the old token. An edge function answers 200 whatever went
+wrong; its refusal's code is the error's `code` (`token_invalid`,
+`not_authorized`, …), and `token_invalid` is given `status` 401 too.
+
+A handler that throws is reported through `onError`, and the bot carries on with
+what is next: nothing a handler, the poll or a renewal throws ends the process.
+A command that arrives while a handler is still running is read as soon as it
+returns, not at the next poll. Panel redraws and deletes fail, with the code
+`not_found`, when the panel is gone.
 
 Replies, panels and DMs need no announcement of their own — the database makes
 it when the row is written, which is also why a bot's answers now appear for
@@ -484,9 +515,9 @@ installs — which is the one moment that sentence is still a decision.
 
 ## What this package does not do yet
 
-- **Hearing a call.** The grant exists and the token honours it, but this
-  package has no `onAudio`: a granted bot connects and subscribes, and reading
-  the frames is `@joinrift/rtc-node`'s API directly for now.
+- **Hearing a call.** The grant exists, the token honours it, and a granted bot
+  holds the key where members encrypt, but this package has no `onAudio`:
+  reading the frames is `@joinrift/rtc-node`'s API on `voice.room` for now.
 - **Attachments.** A bot's reply is text or a panel, in a channel or a DM. A
   panel can show a picture (`uploadImage`), but a bot cannot attach a file to a
   message.

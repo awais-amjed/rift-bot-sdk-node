@@ -25,7 +25,7 @@ function fakeSession() {
       inserted.push(row);
       return [{ id: 7 }];
     },
-    async patch(query: string, body: Record<string, unknown>) {
+    async patchOne(query: string, body: Record<string, unknown>) {
       patched.push({ query, body });
     },
   } as unknown as BotSession;
