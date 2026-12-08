@@ -109,6 +109,25 @@ export class BotSession {
    * {@link login}. For a listener that has to carry the same one, and be
    * given the next: see `RealtimeListener.setToken`.
    */
+  /** How far the server's clock is from this machine's, from its last answer. */
+  #clockOffsetMs = 0;
+
+  /**
+   * Now, in milliseconds, by the server's clock: what a signed `here` is dated
+   * by (`WIRE.md` §9), so a bot on a machine whose clock is wrong is still
+   * believed. Learned from the `Date` header of every answer.
+   */
+  serverNowMs(): number {
+    return Date.now() + this.#clockOffsetMs;
+  }
+
+  async #request(url: string, init: RequestInit = {}): Promise<Response> {
+    const res = await request(url, init);
+    const date = Date.parse(res.headers.get('date') ?? '');
+    if (!Number.isNaN(date)) this.#clockOffsetMs = date - Date.now();
+    return res;
+  }
+
   get token(): string | null {
     return this.#token;
   }
@@ -229,13 +248,13 @@ export class BotSession {
   }
 
   async select<T = Record<string, unknown>>(query: string): Promise<T[]> {
-    const res = await request(`${this.url}/rest/v1/${query}`, { headers: this.#headers() });
+    const res = await this.#request(`${this.url}/rest/v1/${query}`, { headers: this.#headers() });
     await this.#throwIfFailed(res, query);
     return (await res.json()) as T[];
   }
 
   async insert(table: string, row: Record<string, unknown>): Promise<void> {
-    const res = await request(`${this.url}/rest/v1/${table}`, {
+    const res = await this.#request(`${this.url}/rest/v1/${table}`, {
       method: 'POST',
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
       body: JSON.stringify(row),
@@ -248,7 +267,7 @@ export class BotSession {
     table: string,
     row: Record<string, unknown>,
   ): Promise<T[]> {
-    const res = await request(`${this.url}/rest/v1/${table}`, {
+    const res = await this.#request(`${this.url}/rest/v1/${table}`, {
       method: 'POST',
       headers: { ...this.#headers(), Prefer: 'return=representation' },
       body: JSON.stringify(row),
@@ -265,7 +284,7 @@ export class BotSession {
    * this bot's JWT is what it is made against.
    */
   async rpc<T = unknown>(name: string, params: Record<string, unknown>): Promise<T> {
-    const res = await request(`${this.url}/rest/v1/rpc/${name}`, {
+    const res = await this.#request(`${this.url}/rest/v1/rpc/${name}`, {
       method: 'POST',
       headers: this.#headers(),
       body: JSON.stringify(params),
@@ -276,7 +295,7 @@ export class BotSession {
   }
 
   async patch(query: string, body: Record<string, unknown>): Promise<void> {
-    const res = await request(`${this.url}/rest/v1/${query}`, {
+    const res = await this.#request(`${this.url}/rest/v1/${query}`, {
       method: 'PATCH',
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
       body: JSON.stringify(body),
@@ -289,7 +308,7 @@ export class BotSession {
    * `user:` topic, which the rules let a member send to but never hear.
    */
   async broadcast(topic: string, event: string, payload: Record<string, unknown>): Promise<void> {
-    const res = await request(`${this.url}/realtime/v1/api/broadcast`, {
+    const res = await this.#request(`${this.url}/realtime/v1/api/broadcast`, {
       method: 'POST',
       headers: { ...this.#headers(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ messages: [{ topic, event, payload, private: true }] }),
@@ -298,7 +317,7 @@ export class BotSession {
   }
 
   async remove(query: string): Promise<void> {
-    const res = await request(`${this.url}/rest/v1/${query}`, {
+    const res = await this.#request(`${this.url}/rest/v1/${query}`, {
       method: 'DELETE',
       headers: { ...this.#headers(), Prefer: 'return=minimal' },
     });
@@ -312,7 +331,7 @@ export class BotSession {
    * Fails with the code `not_found`. [query] names its rows, with no `select`.
    */
   async patchOne(query: string, body: Record<string, unknown>): Promise<void> {
-    const res = await request(`${this.url}/rest/v1/${query}&select=id`, {
+    const res = await this.#request(`${this.url}/rest/v1/${query}&select=id`, {
       method: 'PATCH',
       headers: { ...this.#headers(), Prefer: 'return=representation' },
       body: JSON.stringify(body),
@@ -323,7 +342,7 @@ export class BotSession {
 
   /** {@link remove}, for the same reason as {@link patchOne}. */
   async removeOne(query: string): Promise<void> {
-    const res = await request(`${this.url}/rest/v1/${query}&select=id`, {
+    const res = await this.#request(`${this.url}/rest/v1/${query}&select=id`, {
       method: 'DELETE',
       headers: { ...this.#headers(), Prefer: 'return=representation' },
     });
@@ -337,7 +356,7 @@ export class BotSession {
    * different one under it.
    */
   async uploadObject(bucket: string, path: string, bytes: Uint8Array, contentType: string): Promise<void> {
-    const res = await request(`${this.url}/storage/v1/object/${bucket}/${path}`, {
+    const res = await this.#request(`${this.url}/storage/v1/object/${bucket}/${path}`, {
       method: 'POST',
       headers: {
         apikey: this.#anonKey,
@@ -353,7 +372,7 @@ export class BotSession {
 
   /** Delete a file this bot uploaded. Storage lets an uploader remove its own. */
   async removeObject(bucket: string, path: string): Promise<void> {
-    const res = await request(`${this.url}/storage/v1/object/${bucket}/${path}`, {
+    const res = await this.#request(`${this.url}/storage/v1/object/${bucket}/${path}`, {
       method: 'DELETE',
       headers: { apikey: this.#anonKey, Authorization: `Bearer ${this.#token}` },
     });
@@ -361,7 +380,7 @@ export class BotSession {
   }
 
   async callFunction(name: string, body: unknown): Promise<Record<string, unknown>> {
-    const res = await request(`${this.url}/functions/v1/${name}`, {
+    const res = await this.#request(`${this.url}/functions/v1/${name}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

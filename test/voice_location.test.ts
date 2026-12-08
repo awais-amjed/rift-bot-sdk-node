@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BotError, type BotSession } from '../src/session.ts';
+import { claimHerePayload, deriveServerIdentity, verifySignature } from '../src/crypto.ts';
+import { BotError, BotSession } from '../src/session.ts';
 import { VoiceConnection } from '../src/voice.ts';
 import {
   VOICE_LOCATION_EVENT,
@@ -10,14 +11,19 @@ import {
   voiceLocation,
 } from '../src/voice_location.ts';
 
+const identity = deriveServerIdentity(Buffer.alloc(32, 7), 'rift.example', 'server-1');
+const NOW = 1765280000000;
+
 /** A session that records its broadcasts, and can refuse the first one. */
-function fakeSession(refuseFirstWith?: number) {
+function fakeSession(refuseFirstWith?: number, now: () => number = () => NOW) {
   const sent: { topic: string; event: string; payload: Record<string, unknown> }[] = [];
   let logins = 0;
   let refuse = refuseFirstWith;
   const session = {
     userId: 'bot-1',
     serverId: 'server-1',
+    identity,
+    serverNowMs: now,
     async broadcast(topic: string, event: string, payload: Record<string, unknown>) {
       if (refuse !== undefined) {
         const status = refuse;
@@ -54,6 +60,46 @@ test('the message is the app\'s: here, {v: 1, userId, channelId}', () => {
   assert.deepEqual(voiceLocation('u', null), { v: 1, userId: 'u', channelId: null });
 });
 
+test('the message is the app\'s, signed', async () => {
+  const { session, sent } = fakeSession();
+  await announcePlace(session, (p) => p.enter('chan'));
+  const payload = sent[0].payload;
+  assert.equal(payload.v, 1);
+  assert.equal(payload.t, NOW);
+  assert.ok(
+    verifySignature(
+      claimHerePayload('server-1', 'bot-1', NOW, 'chan', false, null),
+      payload.sig as string,
+      identity.publicKey,
+    ),
+  );
+});
+
+test('times only go up', async () => {
+  const { session, sent } = fakeSession();
+  void announcePlace(session, (p) => p.enter('chan'));
+  await announcePlace(session, (p) => p.leave('chan'));
+  assert.equal(sent.length, 2);
+  assert.ok((sent[1].payload.t as number) > (sent[0].payload.t as number));
+});
+
+test('the server\'s clock is used', async () => {
+  const ahead = Date.now() + 12 * 3600 * 1000;
+  const real = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('[]', {
+      status: 200,
+      headers: { date: new Date(ahead).toUTCString() },
+    })) as typeof fetch;
+  try {
+    const session = new BotSession('https://rift.example', 'anon', 'server-1', Buffer.alloc(32, 7));
+    await session.select('users?select=id');
+    assert.ok(Math.abs(session.serverNowMs() - ahead) < 5000);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
 test('a bot in two calls is drawn in the newest, and leaves to the one before', () => {
   const places = new VoicePlaces();
   assert.equal(places.enter('a'), 'a');
@@ -80,10 +126,13 @@ test('joining and then leaving says both, in that order, on voice:<server>', asy
   const voice = new VoiceConnection('chan', false, {} as never, room, 0, session);
   void announcePlace(session, (p) => p.enter('chan'));
   await voice.leave();
-  assert.deepEqual(sent, [
-    { topic: 'voice:server-1', event: 'here', payload: { v: 1, userId: 'bot-1', channelId: 'chan' } },
-    { topic: 'voice:server-1', event: 'here', payload: { v: 1, userId: 'bot-1', channelId: null } },
-  ]);
+  assert.deepEqual(
+    sent.map((m) => ({ topic: m.topic, event: m.event, channelId: m.payload.channelId })),
+    [
+      { topic: 'voice:server-1', event: 'here', channelId: 'chan' },
+      { topic: 'voice:server-1', event: 'here', channelId: null },
+    ],
+  );
 });
 
 test('a room the server ends is announced as a leave too', async () => {

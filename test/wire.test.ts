@@ -5,6 +5,7 @@ import { createHmac, createPublicKey, verify } from 'node:crypto';
 
 import {
   conversationContext,
+  claimHerePayload,
   deriveServerIdentity,
   hmac,
   sign,
@@ -247,4 +248,24 @@ test('anything that is not a complete pair is not an invite', () => {
   for (const input of ['', 'http://localhost:8000', '#abc', '   ']) {
     assert.equal(parseInvite(input), null, `"${input}" parsed as an invite`);
   }
+});
+
+/// `WIRE.md` §9 — where a bot says it is in voice, signed like a member's.
+test('signed claims: the here payloads and signatures match the vectors', () => {
+  const v = vectors.signed_claims;
+  const id = vectors.server_identity;
+  const identity = deriveServerIdentity(seed, id.host, id.server_id);
+  const here = claimHerePayload(
+    v.server_id,
+    v.user_id,
+    v.here.at,
+    v.here.channel_id,
+    v.here.sharing,
+    v.here.about,
+  );
+  assert.equal(here, v.here.payload);
+  assert.equal(sign(here, identity.privateKey), v.here.signature);
+  const none = claimHerePayload(v.server_id, v.user_id, v.here_in_none.at, null, false, null);
+  assert.equal(none, v.here_in_none.payload);
+  assert.equal(sign(none, identity.privateKey), v.here_in_none.signature);
 });

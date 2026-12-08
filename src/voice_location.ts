@@ -1,3 +1,4 @@
+import { claimHerePayload, sign } from './crypto.ts';
 import { BotError, type BotSession } from './session.ts';
 
 /**
@@ -13,7 +14,10 @@ import { BotError, type BotSession } from './session.ts';
  * on joining and on leaving, like everybody else.
  *
  * The message is the app's own (`VoiceLocations` in `rift-app`): `here`, with
- * `{v: 1, userId, channelId}`, a null channel meaning "in none".
+ * `{v: 1, userId, channelId}`, a null channel meaning "in none", and `t` and
+ * `sig`: the bot's signature over it, dated by the server's clock
+ * (`WIRE.md` §9). The apps take an unsigned one only from an older SDK, and
+ * will stop.
  */
 export const VOICE_LOCATION_EVENT = 'here';
 export const VOICE_LOCATION_VERSION = 1;
@@ -25,8 +29,9 @@ export function voiceLocationTopic(serverId: string): string {
 export function voiceLocation(
   userId: string,
   channelId: string | null,
-): { v: number; userId: string; channelId: string | null } {
-  return { v: VOICE_LOCATION_VERSION, userId, channelId };
+  signed?: { t: number; sig: string },
+): { v: number; userId: string; channelId: string | null; t?: number; sig?: string } {
+  return { v: VOICE_LOCATION_VERSION, userId, channelId, ...signed };
 }
 
 /**
@@ -53,7 +58,10 @@ export class VoicePlaces {
   }
 }
 
-const places = new WeakMap<BotSession, { places: VoicePlaces; said: Promise<void> }>();
+const places = new WeakMap<
+  BotSession,
+  { places: VoicePlaces; said: Promise<void>; lastAt: number }
+>();
 
 /**
  * Move this bot's place with [move] and tell the server's members.
@@ -72,22 +80,32 @@ export function announcePlace(
 ): Promise<void> {
   let entry = places.get(session);
   if (!entry) {
-    entry = { places: new VoicePlaces(), said: Promise.resolve() };
+    entry = { places: new VoicePlaces(), said: Promise.resolve(), lastAt: 0 };
     places.set(session, entry);
   }
   const channelId = move(entry.places);
-  entry.said = entry.said.then(() => say(session, channelId));
+  const said = entry;
+  entry.said = entry.said.then(() => {
+    // Each later than the last, or a reader takes the second as a replay.
+    const now = session.serverNowMs();
+    said.lastAt = now > said.lastAt ? now : said.lastAt + 1;
+    return say(session, channelId, said.lastAt);
+  });
   return entry.said;
 }
 
-async function say(session: BotSession, channelId: string | null): Promise<void> {
+async function say(session: BotSession, channelId: string | null, at: number): Promise<void> {
   const userId = session.userId;
   if (userId === null) return;
+  const sig = sign(
+    claimHerePayload(session.serverId, userId, at, channelId, false, null),
+    session.identity.privateKey,
+  );
   const send = () =>
     session.broadcast(
       voiceLocationTopic(session.serverId),
       VOICE_LOCATION_EVENT,
-      voiceLocation(userId, channelId),
+      voiceLocation(userId, channelId, { t: at, sig }),
     );
   try {
     await send();

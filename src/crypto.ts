@@ -78,6 +78,26 @@ export function sign(payload: string, privateKey: KeyObject): string {
   return nodeSign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64');
 }
 
+/**
+ * What a member — or a bot — signs to say where it is in voice (`WIRE.md` §9).
+ *
+ * Realtime takes anybody's word for whose `here` a broadcast is, so the apps
+ * believe one only with its sender's signature, by its sign-in key, dated by
+ * the server's clock. Joined with `:`, the free text last; a missing channel
+ * and description are empty, and sharing counts only with a channel.
+ */
+export function claimHerePayload(
+  serverId: string,
+  userId: string,
+  at: number,
+  channelId: string | null,
+  sharing: boolean,
+  about: string | null,
+): string {
+  const shares = sharing && channelId !== null ? 1 : 0;
+  return `here:v1:${serverId}:${userId}:${at}:${channelId ?? ''}:${shares}:${about ?? ''}`;
+}
+
 /** DER prefix for a raw 32-byte Ed25519 public key. */
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
 
