@@ -104,11 +104,6 @@ export class BotSession {
     });
   }
 
-  /**
-   * The JWT this session signs its requests with, or null before the first
-   * {@link login}. For a listener that has to carry the same one, and be
-   * given the next: see `RealtimeListener.setToken`.
-   */
   /** How far the server's clock is from this machine's, from its last answer. */
   #clockOffsetMs = 0;
 
@@ -128,6 +123,11 @@ export class BotSession {
     return res;
   }
 
+  /**
+   * The JWT this session signs its requests with, or null before the first
+   * {@link login}. For a listener that has to carry the same one, and be
+   * given the next: see `RealtimeListener.setToken`.
+   */
   get token(): string | null {
     return this.#token;
   }

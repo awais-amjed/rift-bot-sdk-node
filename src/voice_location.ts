@@ -58,6 +58,20 @@ export class VoicePlaces {
   }
 }
 
+/** How far from a reader's clock a signed `here` may be (`WIRE.md` §9). */
+const HERE_WINDOW_MS = 120_000;
+
+/**
+ * The time to sign the next `here` with, at [now] by the server's clock:
+ * later than [lastAt], or a reader takes it for a replay. Unless the last is
+ * further ahead than any reader takes: dated by a clock since put right,
+ * nobody took it, and every one after it would be refused too.
+ */
+function nextAt(now: number, lastAt: number): number {
+  if (now > lastAt || lastAt - now > HERE_WINDOW_MS) return now;
+  return lastAt + 1;
+}
+
 const places = new WeakMap<
   BotSession,
   { places: VoicePlaces; said: Promise<void>; lastAt: number }
@@ -86,9 +100,7 @@ export function announcePlace(
   const channelId = move(entry.places);
   const said = entry;
   entry.said = entry.said.then(() => {
-    // Each later than the last, or a reader takes the second as a replay.
-    const now = session.serverNowMs();
-    said.lastAt = now > said.lastAt ? now : said.lastAt + 1;
+    said.lastAt = nextAt(session.serverNowMs(), said.lastAt);
     return say(session, channelId, said.lastAt);
   });
   return entry.said;

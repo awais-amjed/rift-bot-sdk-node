@@ -83,6 +83,25 @@ test('times only go up', async () => {
   assert.ok((sent[1].payload.t as number) > (sent[0].payload.t as number));
 });
 
+test('a time far ahead of the clock starts again from now', async () => {
+  // Dated by a clock since put right: no reader took it.
+  let now = NOW + 5 * 3600 * 1000;
+  const { session, sent } = fakeSession(undefined, () => now);
+  await announcePlace(session, (p) => p.enter('chan'));
+  now = NOW;
+  await announcePlace(session, (p) => p.leave('chan'));
+  assert.equal(sent[1].payload.t, NOW);
+});
+
+test('a time a little ahead still only goes up', async () => {
+  let now = NOW + 1000;
+  const { session, sent } = fakeSession(undefined, () => now);
+  await announcePlace(session, (p) => p.enter('chan'));
+  now = NOW;
+  await announcePlace(session, (p) => p.leave('chan'));
+  assert.equal(sent[1].payload.t, NOW + 1001);
+});
+
 test('the server\'s clock is used', async () => {
   const ahead = Date.now() + 12 * 3600 * 1000;
   const real = globalThis.fetch;
